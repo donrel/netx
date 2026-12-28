@@ -1,0 +1,833 @@
+/// `netx watch`: continuous link sampling with an aggregated live dashboard.
+namespace netx.watch
+
+@derive(Copy)
+pub struct WatchOptions {
+    pub interval_ns: u64,
+    pub duration_ns: u64 = 0,
+    pub max_samples: u64 = 0,
+    pub jsonl: bool = false,
+    pub tty: bool = false,
+    pub color: bool = false,
+}
+
+pub struct FailureCount {
+    pub name: str,
+    pub count: u64,
+}
+
+pub struct CheckTrack {
+    pub name: str,
+    pub statuses: Vec<netx.model.Status>,
+}
+
+pub struct WatchState {
+    pub profile: str,
+    pub target: str,
+    pub interval_ns: u64,
+    pub started_ns: u64,
+    pub samples: u64,
+    pub passed: u64,
+    pub durations_ms: Vec<u64>,
+    pub tracks: Vec<CheckTrack>,
+    pub failure_stages: Vec<FailureCount>,
+    pub failure_classes: Vec<FailureCount>,
+    pub latest: Option<netx.model.Report>,
+}
+
+/// Fresh watch state for one profile.
+pub fn WatchState.start(profile: str, interval_ns: u64, started_ns: u64) -> WatchState {
+    WatchState {
+        profile: profile.clone(),
+        target: "",
+        interval_ns,
+        started_ns,
+        samples: 0,
+        passed: 0,
+        durations_ms: [],
+        tracks: [],
+        failure_stages: [],
+        failure_classes: [],
+        latest: .None,
+    }
+}
+
+fn bump_count(mut items: Vec<FailureCount>, name: str) {
+    for i in 0..items.len() {
+        if items[i].name == name {
+            items[i].count += 1
+            return
+        }
+    }
+    items.push(FailureCount { name: name.clone(), count: 1 })
+}
+
+fn bump_track(mut tracks: Vec<CheckTrack>, name: str, status: netx.model.Status) {
+    for i in 0..tracks.len() {
+        if tracks[i].name == name {
+            tracks[i].statuses.push(status)
+            return
+        }
+    }
+    let statuses: Vec<netx.model.Status> = [status]
+    tracks.push(CheckTrack { name: name.clone(), statuses })
+}
+
+/// Index of the primary failed or incomplete check for a report.
+pub fn primary_issue_index(report: netx.model.Report) -> Option<u64> {
+    for i in 0..report.checks.len() {
+        if report.checks[i].status is .Fail {
+            return .Some(i)
+        }
+    }
+    for i in 0..report.checks.len() {
+        let c = report.checks[i]
+        if c.required && (c.status is .Skip || c.status is .Unknown) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Records one diagnostic sample into the running state.
+pub fn WatchState.record(mut st: WatchState, move report: netx.model.Report) {
+    st.samples += 1
+    st.durations_ms.push(report.duration_ms)
+    let passed = report.exit_code == 0
+    if passed {
+        st.passed += 1
+    }
+    let primary_name = ""
+    let primary_class = ""
+    let have_primary = false
+    if !passed {
+        for c in report.checks {
+            bump_track(mut st.tracks, c.name, c.status)
+            if !have_primary && c.status is .Fail {
+                have_primary = true
+                primary_name = c.name.clone()
+                primary_class = match c.error_class {
+                    .Some(cl) => cl.clone(),
+                    .None => "failed",
+                }
+            }
+        }
+        if !have_primary {
+            for c in report.checks {
+                if !have_primary && c.required && (c.status is .Skip || c.status is .Unknown) {
+                    have_primary = true
+                    primary_name = c.name.clone()
+                    primary_class = match c.error_class {
+                        .Some(cl) => cl.clone(),
+                        .None => "incomplete",
+                    }
+                }
+            }
+        }
+        if !have_primary {
+            primary_name = "unknown"
+            primary_class = "unknown"
+        }
+        bump_count(mut st.failure_stages, primary_name)
+        bump_count(mut st.failure_classes, primary_class)
+    } else {
+        for c in report.checks {
+            bump_track(mut st.tracks, c.name, c.status)
+        }
+    }
+    st.target = report.target.clone()
+    st.latest = .Some(report)
+}
+
+/// Nearest-rank percentile over sample durations (p in 1..=100).
+pub fn percentile(durations_ms: Vec<u64>, p: u64) -> u64 {
+    let n = durations_ms.len()
+    if n == 0 {
+        return 0
+    }
+    let sorted = durations_ms.clone()
+    sorted.sort()
+    let rank = (p * n + 99) / 100
+    if rank < 1 {
+        rank = 1
+    }
+    if rank > n {
+        rank = n
+    }
+    sorted[rank - 1]
+}
+
+/// Uptime percentage with one decimal place.
+pub fn uptime_text(passed: u64, samples: u64) -> str {
+    if samples == 0 {
+        return "n/a"
+    }
+    let tenths = (passed * 1000 + samples / 2) / samples
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+fn uptime_color_code(passed: u64, samples: u64) -> str {
+    if samples == 0 {
+        return "2"
+    }
+    if passed == samples {
+        "32"
+    } else {
+        let tenths = (passed * 1000 + samples / 2) / samples
+        if tenths >= 900 { "33" } else { "31" }
+    }
+}
+
+fn interval_text(ns: u64) -> str {
+    if ns % 1_000_000_000 == 0 {
+        "${ns / 1_000_000_000}s"
+    } else {
+        netx.model.format_duration(ns / 1_000_000)
+    }
+}
+
+fn elapsed_text(ms: u64) -> str {
+    if ms < 1000 {
+        return "${ms} ms"
+    }
+    let secs = ms / 1000
+    if secs < 60 {
+        "${secs}s"
+    } else if secs < 3600 {
+        "${secs / 60}m ${secs % 60}s"
+    } else {
+        "${secs / 3600}h ${(secs % 3600) / 60}m"
+    }
+}
+
+fn spark_char(level: u64) -> str {
+    match level {
+        0 => "▁",
+        1 => "▂",
+        2 => "▃",
+        3 => "▄",
+        4 => "▅",
+        5 => "▆",
+        6 => "▇",
+        _ => "█",
+    }
+}
+
+fn recent_bounds(durations: Vec<u64>, max_points: u64) -> (u64, u64) {
+    let n = durations.len()
+    if n == 0 {
+        return (0, 0)
+    }
+    let start = if n > max_points { n - max_points } else { 0 }
+    let min_v = durations[start]
+    let max_v = durations[start]
+    for i in start..n {
+        let v = durations[i]
+        if v < min_v {
+            min_v = v
+        }
+        if v > max_v {
+            max_v = v
+        }
+    }
+    (min_v, max_v)
+}
+
+/// Block sparkline of sample durations (last `max_points` samples).
+pub fn sparkline(durations_ms: Vec<u64>, max_points: u64) -> str {
+    let n = durations_ms.len()
+    if n == 0 {
+        return ""
+    }
+    let start = if n > max_points { n - max_points } else { 0 }
+    let range = recent_bounds(durations_ms, max_points)
+    let min_v = range.0
+    let max_v = range.1
+    let out = ""
+    for i in start..n {
+        let v = durations_ms[i]
+        let level = if max_v == min_v {
+            3
+        } else {
+            ((v - min_v) * 7) / (max_v - min_v)
+        }
+        out.push(spark_char(level))
+    }
+    out
+}
+
+fn watch_pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+fn failure_counts_text(items: Vec<FailureCount>) -> str {
+    let parts: Vec<str> = []
+    for item in items {
+        parts.push("${item.name} ×${item.count}")
+    }
+    std.text.join(parts, " · ")
+}
+
+fn format_timings(report: netx.model.Report) -> str {
+    let parts: Vec<str> = []
+    for c in report.checks {
+        parts.push("${c.name} ${netx.model.format_duration(c.duration_ms)}")
+    }
+    std.text.join(parts, " · ")
+}
+
+/// One compact line per sample for non-TTY text output.
+pub fn render_sample_line(index: u64, report: netx.model.Report) -> str {
+    if report.exit_code == 0 {
+        "[${index}] ✓ PASS  ${netx.model.format_duration(report.duration_ms)}  ${report.summary}\n"
+    } else {
+        let detail = report.summary.clone()
+        let class = "error"
+        match primary_issue_index(report) {
+            .Some(i) => {
+                let c = report.checks[i]
+                detail = "${c.name} · ${c.summary}"
+                class = match c.error_class {
+                    .Some(cl) => cl.clone(),
+                    .None => "incomplete",
+                }
+            },
+            .None => (),
+        }
+        "[${index}] ✗ FAIL  ${netx.model.format_duration(report.duration_ms)}  ${detail} [${class}]\n"
+    }
+}
+
+fn header_title(st: WatchState, color: bool) -> str {
+    let out = netx.format.paint("netx watch", "1", color)
+    out.push(" · ")
+    out.push(netx.format.paint(st.profile.clone(), "36", color))
+    out
+}
+
+fn meta_text(st: WatchState, now_ns: u64) -> str {
+    let meta = ""
+    if !st.target.is_empty() && st.target != st.profile {
+        meta.push("target ${st.target} · ")
+    }
+    let elapsed = netx.model.elapsed_ms(st.started_ns, now_ns)
+    meta.push("every ${interval_text(st.interval_ns)} · samples ${st.samples} · elapsed ${elapsed_text(elapsed)}")
+    meta
+}
+
+fn stats_line(st: WatchState, color: bool) -> str {
+    let last_pass = false
+    match st.latest {
+        .Some(report) => if report.exit_code == 0 {
+            last_pass = true
+        },
+        .None => (),
+    }
+    let out = "  uptime "
+    out.push(netx.format.paint(uptime_text(st.passed, st.samples), uptime_color_code(st.passed, st.samples), color))
+    out.push(" · p50 ")
+    out.push(netx.model.format_duration(percentile(st.durations_ms, 50)))
+    out.push(" · p95 ")
+    out.push(netx.model.format_duration(percentile(st.durations_ms, 95)))
+    out.push(" · last ")
+    if last_pass {
+        out.push(netx.format.paint("PASS", "32", color))
+    } else {
+        out.push(netx.format.paint("FAIL", "31", color))
+    }
+    out
+}
+
+fn name_width_of(st: WatchState) -> u64 {
+    let name_w = 9u64
+    for t in st.tracks {
+        if t.name.len() > name_w {
+            name_w = t.name.len()
+        }
+    }
+    name_w
+}
+
+fn track_lines(st: WatchState, name_w: u64, color: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    for t in st.tracks {
+        let line = "  "
+        line.push(netx.format.paint(watch_pad_right(t.name.clone(), name_w), "1", color))
+        line.push("  ")
+        let n = t.statuses.len()
+        let start = if n > 24 { n - 24 } else { 0 }
+        if n > 24 {
+            line.push(netx.format.paint("… ", "2", color))
+        }
+        for i in start..n {
+            if i > start {
+                line.push(" ")
+            }
+            line.push(netx.format.glyph_colored(t.statuses[i], color))
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+fn latency_line(st: WatchState, name_w: u64, color: bool) -> str {
+    if st.durations_ms.len() == 0 {
+        return ""
+    }
+    let bounds = recent_bounds(st.durations_ms, 32)
+    let line = "  "
+    line.push(netx.format.paint(watch_pad_right("latency", name_w), "2", color))
+    line.push("  ")
+    line.push(netx.format.paint(sparkline(st.durations_ms, 32), "36", color))
+    line.push(netx.format.paint("  (${netx.model.format_duration(bounds.0)} – ${netx.model.format_duration(bounds.1)})", "2", color))
+    line
+}
+
+fn latest_lines(st: WatchState, name_w: u64, color: bool, include_detail: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    match st.latest {
+        .Some(report) => {
+            if report.exit_code == 0 {
+                let line = "  "
+                line.push(netx.format.paint(watch_pad_right("latest", name_w), "2", color))
+                line.push("  ")
+                line.push(netx.format.glyph_colored(.Pass, color))
+                line.push(" ")
+                line.push(netx.format.paint("PASS", "32", color))
+                line.push(" · ${report.summary} · ${netx.model.format_duration(report.duration_ms)}")
+                lines.push(line)
+            } else {
+                match primary_issue_index(report) {
+                    .Some(idx) => {
+                        let c = report.checks[idx]
+                        let status_word = if c.status is .Fail { "FAIL" } else { "INCOMPLETE" }
+                        let word_color = if c.status is .Fail { "31" } else { "33" }
+                        let line = "  "
+                        line.push(netx.format.paint(watch_pad_right("latest", name_w), "2", color))
+                        line.push("  ")
+                        line.push(netx.format.glyph_colored(c.status, color))
+                        line.push(" ")
+                        line.push(netx.format.paint(status_word, word_color, color))
+                        line.push(" · ${c.name} · ${c.summary}")
+                        lines.push(line)
+                        if include_detail {
+                            let class = match c.error_class {
+                                .Some(cl) => cl.clone(),
+                                .None => "unknown",
+                            }
+                            lines.push("    class  ${class}")
+                            let at = if c.location == "local" && c.target == "local" {
+                                "local"
+                            } else {
+                                "${c.location} · ${c.target}"
+                            }
+                            lines.push("    at     ${at}")
+                        }
+                    },
+                    .None => {
+                        let line = "  "
+                        line.push(netx.format.paint(watch_pad_right("latest", name_w), "2", color))
+                        line.push("  ")
+                        line.push(netx.format.glyph_colored(.Fail, color))
+                        line.push(" ")
+                        line.push(netx.format.paint("FAIL", "31", color))
+                        line.push(" · ${report.summary}")
+                        lines.push(line)
+                    },
+                }
+            }
+        },
+        .None => (),
+    }
+    lines
+}
+
+fn aggregate_line(label: str, items: Vec<FailureCount>, name_w: u64, color: bool) -> str {
+    let line = "  "
+    line.push(netx.format.paint(watch_pad_right(label, name_w), "2", color))
+    line.push("  ")
+    line.push(failure_counts_text(items))
+    line
+}
+
+fn timings_line(report: netx.model.Report, name_w: u64, color: bool) -> str {
+    let line = "  "
+    line.push(netx.format.paint(watch_pad_right("timings", name_w), "2", color))
+    line.push("  ")
+    line.push(format_timings(report))
+    line
+}
+
+fn primary_detail_text(st: WatchState) -> str {
+    match st.latest {
+        .Some(report) => {
+            if report.exit_code != 0 {
+                match primary_issue_index(report) {
+                    .Some(idx) => {
+                        let c = report.checks[idx]
+                        let class = match c.error_class {
+                            .Some(cl) => cl.clone(),
+                            .None => "unknown",
+                        }
+                        let at = if c.location == "local" && c.target == "local" {
+                            "local"
+                        } else {
+                            "${c.location} · ${c.target}"
+                        }
+                        return "${class} · at ${at}"
+                    },
+                    .None => return "",
+                }
+            }
+            ""
+        },
+        .None => "",
+    }
+}
+
+fn full_lines(st: WatchState, now_ns: u64, color: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    lines.push(header_title(st, color))
+    lines.push(netx.format.paint(meta_text(st, now_ns), "2", color))
+    lines.push("")
+    if st.samples == 0 {
+        lines.push("  waiting for first sample...")
+        return lines
+    }
+    lines.push(stats_line(st, color))
+    lines.push("")
+    let name_w = name_width_of(st)
+    for line in track_lines(st, name_w, color) {
+        lines.push(line.clone())
+    }
+    if st.durations_ms.len() > 0 {
+        lines.push("")
+        lines.push(latency_line(st, name_w, color))
+    }
+    let latest = latest_lines(st, name_w, color, true)
+    if latest.len() > 0 {
+        lines.push("")
+        for line in latest {
+            lines.push(line.clone())
+        }
+        if st.failure_stages.len() > 0 {
+            lines.push(aggregate_line("failures", st.failure_stages, name_w, color))
+        }
+        if st.failure_classes.len() > 0 {
+            lines.push(aggregate_line("cases", st.failure_classes, name_w, color))
+        }
+        match st.latest {
+            .Some(report) => lines.push(timings_line(report, name_w, color)),
+            .None => (),
+        }
+    }
+    lines
+}
+
+fn compact_lines(
+    st: WatchState,
+    now_ns: u64,
+    color: bool,
+    with_latency: bool,
+    with_aggregates: bool,
+    with_timings: bool,
+    with_fail_detail: bool,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    if st.samples == 0 {
+        return full_lines(st, now_ns, color)
+    }
+    let title = header_title(st, color)
+    title.push(" · ")
+    title.push(netx.format.paint(meta_text(st, now_ns), "2", color))
+    lines.push(title)
+    lines.push(stats_line(st, color))
+    let name_w = name_width_of(st)
+    for line in track_lines(st, name_w, color) {
+        lines.push(line.clone())
+    }
+    if with_latency && st.durations_ms.len() > 0 {
+        lines.push(latency_line(st, name_w, color))
+    }
+    for line in latest_lines(st, name_w, color, false) {
+        lines.push(line.clone())
+    }
+    if with_fail_detail {
+        let detail = primary_detail_text(st)
+        if !detail.is_empty() {
+            lines.push("  ${detail}")
+        }
+    }
+    if with_aggregates && (st.failure_stages.len() > 0 || st.failure_classes.len() > 0) {
+        let parts: Vec<str> = []
+        if st.failure_stages.len() > 0 {
+            parts.push("failures ${failure_counts_text(st.failure_stages)}")
+        }
+        if st.failure_classes.len() > 0 {
+            parts.push("cases ${failure_counts_text(st.failure_classes)}")
+        }
+        lines.push("  ${std.text.join(parts, " · ")}")
+    }
+    if with_timings {
+        match st.latest {
+            .Some(report) => lines.push("  timings  ${format_timings(report)}"),
+            .None => (),
+        }
+    }
+    lines
+}
+
+/// Truncates a line to at most `max_cols` visible cells, preserving ANSI SGR escapes.
+fn truncate_visible(line: str, max_cols: u64) -> str {
+    if max_cols == 0 {
+        return line.clone()
+    }
+    let out = ""
+    let cols = 0u64
+    let had_esc = false
+    let truncated = false
+    let i = 0u64
+    let n = line.len()
+    let esc_byte: u8 = 27
+    let lbracket: u8 = 91
+    let min_final: u8 = 64
+    let max_final: u8 = 126
+    let m2: u8 = 0xE0
+    let v2: u8 = 0xC0
+    let m3: u8 = 0xF0
+    let v3: u8 = 0xE0
+    let m4: u8 = 0xF8
+    let v4: u8 = 0xF0
+    while i < n {
+        let b = line.byte(i)
+        if b == esc_byte {
+            had_esc = true
+            out.push(line[i..i + 1])
+            i += 1
+            if i < n && line.byte(i) == lbracket {
+                out.push(line[i..i + 1])
+                i += 1
+                while i < n {
+                    let c = line.byte(i)
+                    out.push(line[i..i + 1])
+                    i += 1
+                    if c >= min_final && c <= max_final {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+        let seq = 1u64
+        if (b & m2) == v2 {
+            seq = 2
+        } else if (b & m3) == v3 {
+            seq = 3
+        } else if (b & m4) == v4 {
+            seq = 4
+        }
+        if cols >= max_cols {
+            truncated = true
+            break
+        }
+        let end = if i + seq > n { n } else { i + seq }
+        out.push(line[i..end])
+        i = end
+        cols += 1
+    }
+    if truncated && had_esc {
+        out.push("\x1b[0m")
+    }
+    out
+}
+
+/// Builds a cursor-relative redraw frame: moves up over the previous frame and
+/// clears each line instead of clearing the whole screen.
+pub fn build_redraw_frame(lines: Vec<str>, prev_lines: u64) -> (str, u64) {
+    let n = lines.len()
+    let out = ""
+    if prev_lines > 0 {
+        out.push("\x1b[${prev_lines}A\r")
+    }
+    for i in 0..lines.len() {
+        out.push("\x1b[2K")
+        out.push(lines[i].clone())
+        out.push("\n")
+    }
+    if prev_lines > n {
+        let extra = prev_lines - n
+        for _ in 0..extra {
+            out.push("\x1b[2K\n")
+        }
+        out.push("\x1b[${extra}A\r")
+    }
+    (out, n)
+}
+
+/// Layout lines adapted to a terminal size (rows/cols; 0 = defaults 24x80).
+pub fn dashboard_lines_sized(st: WatchState, now_ns: u64, color: bool, rows: u16, cols: u16) -> Vec<str> {
+    let rows_eff = if rows == 0 { 24u64 } else { rows.to_u64() }
+    let cols_eff = if cols == 0 { 80u64 } else { cols.to_u64() }
+    let max_rows = if rows_eff > 1 { rows_eff - 1 } else { 1 }
+    let max_cols = if cols_eff > 1 { cols_eff - 1 } else { 1 }
+    let full = full_lines(st, now_ns, color)
+    let chosen: Vec<str> = if full.len() <= max_rows {
+        full
+    } else {
+        let level1 = compact_lines(st, now_ns, color, true, true, true, true)
+        if level1.len() <= max_rows {
+            level1
+        } else {
+            let level2 = compact_lines(st, now_ns, color, true, true, false, true)
+            if level2.len() <= max_rows {
+                level2
+            } else {
+                let level3 = compact_lines(st, now_ns, color, true, false, false, true)
+                if level3.len() <= max_rows {
+                    level3
+                } else {
+                    let level4 = compact_lines(st, now_ns, color, false, false, false, true)
+                    if level4.len() <= max_rows {
+                        level4
+                    } else {
+                        let essential = compact_lines(st, now_ns, color, false, false, false, false)
+                        if essential.len() <= max_rows {
+                            essential
+                        } else {
+                            let cut: Vec<str> = []
+                            for i in 0..max_rows {
+                                if i < essential.len() {
+                                    cut.push(essential[i].clone())
+                                }
+                            }
+                            cut
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for line in chosen {
+        out.push(truncate_visible(line, max_cols))
+    }
+    out
+}
+
+/// Aggregated dashboard frame for the current watch state (unconstrained size).
+pub fn render_dashboard(st: WatchState, now_ns: u64, color: bool) -> str {
+    let lines = dashboard_lines_sized(st, now_ns, color, 1000, 1000)
+    let out = ""
+    for line in lines {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+fn elapsed_ns(now: u64, start: u64) -> u64 {
+    if now >= start { now - start } else { 0 }
+}
+
+fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn watch_json_line(index: u64, report: netx.model.Report) -> str {
+    let body = std.json.encode(report)
+    "{\"index\":${index},\"report\":${body}}\n"
+}
+
+/// Runs continuous sampling for one profile until duration/samples are reached.
+/// Returns 0 when every sample passed, 1 when any sample failed.
+pub fn run_watch(target: netx.diagnose.DiagnoseTarget, options: WatchOptions) -> u8 needs { netx.probe.Probe, std.sys.Clock, std.sys.Stdio } {
+    let started_ns = std.sys.Clock.now()
+    let label = netx.diagnose.DiagnoseTarget.label(target)
+    let st = WatchState.start(label, options.interval_ns, started_ns)
+    let failed_any = false
+    let output_ok = true
+    let index = 0u64
+    let prev_lines = 0u64
+    let prev_cols = 0u16
+    while (options.max_samples == 0 || index < options.max_samples) && output_ok {
+        let report = netx.diagnose.run_diagnose_spec(target)
+        let sample_failed = report.exit_code != 0
+        if sample_failed {
+            failed_any = true
+        }
+        index += 1
+        if options.jsonl {
+            if !write_stdout(watch_json_line(index, report)) {
+                output_ok = false
+            }
+        } else if options.tty {
+            st.record(move report)
+            let size = netx.probe.Probe.terminal_size()
+            if prev_lines > 0 && size.cols != prev_cols {
+                if !write_stdout("\x1b[H\x1b[J") {
+                    output_ok = false
+                }
+                prev_lines = 0
+            }
+            let lines = dashboard_lines_sized(st, std.sys.Clock.now(), options.color, size.rows, size.cols)
+            let frame_result = build_redraw_frame(lines, prev_lines)
+            prev_lines = frame_result.1
+            prev_cols = size.cols
+            if !write_stdout(frame_result.0) {
+                output_ok = false
+            }
+        } else {
+            if !write_stdout(render_sample_line(index, report)) {
+                output_ok = false
+            }
+            st.record(move report)
+        }
+        if !output_ok {
+            break
+        }
+        if options.max_samples > 0 && index >= options.max_samples {
+            break
+        }
+        if options.duration_ns > 0 && elapsed_ns(std.sys.Clock.now(), started_ns) >= options.duration_ns {
+            break
+        }
+        let sleep_ns = if options.duration_ns > 0 {
+            let elapsed = elapsed_ns(std.sys.Clock.now(), started_ns)
+            if elapsed >= options.duration_ns {
+                0
+            } else {
+                let rem = options.duration_ns - elapsed
+                if options.interval_ns < rem { options.interval_ns } else { rem }
+            }
+        } else {
+            options.interval_ns
+        }
+        if sleep_ns > 0 {
+            std.time.sleep(std.time.nanos(sleep_ns))
+        }
+        if options.duration_ns > 0 && elapsed_ns(std.sys.Clock.now(), started_ns) >= options.duration_ns {
+            break
+        }
+    }
+    if output_ok {
+        if options.jsonl {
+            // JSONL stays one object per line; no dashboard epilogue.
+        } else if options.tty {
+            // Cursor already sits on the line after the last dashboard line.
+        } else {
+            let footer = "\n"
+            footer.push(render_dashboard(st, std.sys.Clock.now(), false))
+            write_stdout(footer)
+        }
+    }
+    if failed_any { 1u8 } else { 0u8 }
+}

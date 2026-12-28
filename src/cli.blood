@@ -1,0 +1,282 @@
+/// Command-line entry for netx: doctor, check and diagnose.
+namespace netx.cli
+
+/// Local-first network link diagnostics CLI.
+@derive(cli.Command)
+@cli.Command(name: "netx", about: "Local-first network link diagnostics: doctor, check, diagnose, watch", version: "0.1.0")
+pub enum Cmd {
+    /// Inspect local network environment and required tools
+    @cli.Command(help: "Inspect local network environment and dependency tools")
+    Doctor {
+        /// Emit machine-readable JSON on stdout
+        @cli.Command(help: "Emit machine-readable JSON")
+        json: bool,
+        /// Per-step timeout budget (e.g. 5s, 500ms)
+        @cli.Command(help: "Per-step timeout budget (e.g. 5s, 500ms)", value_name: "DUR", default: "5s")
+        timeout: str,
+    },
+    /// Check a domain, host:port or HTTP(S) URL
+    @cli.Command(help: "Check a domain, host:port or HTTP(S) URL")
+    Check {
+        /// Domain, host:port or http(s):// URL
+        @cli.Command(positional: true, help: "Target: domain, host:port or http(s):// URL", value_name: "TARGET")
+        target: str,
+        /// Emit machine-readable JSON on stdout
+        @cli.Command(help: "Emit machine-readable JSON")
+        json: bool,
+        /// Per-step timeout budget (e.g. 5s, 500ms)
+        @cli.Command(help: "Per-step timeout budget (e.g. 5s, 500ms)", value_name: "DUR", default: "5s")
+        timeout: str,
+    },
+    /// Diagnose a host:port target, URL (optionally via an SSH bastion) or a named profile
+    @cli.Command(help: "Diagnose a host:port target, http(s):// URL (optionally via an SSH bastion) or a named config profile")
+    Diagnose {
+        /// Target host:port, URL or profile name
+        @cli.Command(positional: true, help: "Target host:port (e.g. 192.168.0.75:3306), http(s):// URL or profile name", value_name: "TARGET")
+        target: str,
+        /// SSH Host alias for the bastion hop (omit for local-only checks)
+        @cli.Command(help: "SSH Host alias for the bastion hop (omit for local-only checks)", value_name: "ALIAS")
+        bastion: Option<str> = .None,
+        /// Path to config.yaml (only needed for profile names)
+        @cli.Command(help: "Path to config.yaml (only needed for profile names)", value_name: "PATH")
+        config: Option<str> = .None,
+        /// Per-step timeout (default: 5s for direct targets, profile value otherwise)
+        @cli.Command(help: "Per-step timeout (default: 5s for direct targets, profile value otherwise)", value_name: "DUR")
+        timeout: Option<str> = .None,
+        /// Emit machine-readable JSON on stdout
+        @cli.Command(help: "Emit machine-readable JSON")
+        json: bool,
+    },
+    /// Continuously sample a target, URL or profile with a live dashboard
+    @cli.Command(help: "Watch a host:port target, http(s):// URL or named profile continuously: live stage history, uptime, p50/p95 and failure distribution")
+    Watch {
+        /// Target host:port, URL or profile name
+        @cli.Command(positional: true, help: "Target host:port (e.g. 192.168.0.75:3306), http(s):// URL or profile name", value_name: "TARGET")
+        target: str,
+        /// SSH Host alias for the bastion hop (omit for local-only checks)
+        @cli.Command(help: "SSH Host alias for the bastion hop (omit for local-only checks)", value_name: "ALIAS")
+        bastion: Option<str> = .None,
+        /// Path to config.yaml (only needed for profile names)
+        @cli.Command(help: "Path to config.yaml (only needed for profile names)", value_name: "PATH")
+        config: Option<str> = .None,
+        /// Per-step timeout (default: 5s for direct targets, profile value otherwise)
+        @cli.Command(help: "Per-step timeout (default: 5s for direct targets, profile value otherwise)", value_name: "DUR")
+        timeout: Option<str> = .None,
+        /// Sampling interval (e.g. 2s, 500ms)
+        @cli.Command(help: "Sampling interval (e.g. 2s, 500ms)", value_name: "DUR", default: "2s")
+        interval: str,
+        /// Stop after this duration (default: run until Ctrl-C)
+        @cli.Command(help: "Stop after this duration (default: run until Ctrl-C)", value_name: "DUR")
+        duration: Option<str> = .None,
+        /// Stop after N samples (0 = unlimited)
+        @cli.Command(help: "Stop after N samples (0 = unlimited)", value_name: "N", default: "0")
+        samples: u64,
+        /// Emit one JSON object per sample (JSONL)
+        @cli.Command(help: "Emit one JSON object per sample (JSONL)")
+        jsonl: bool,
+    },
+}
+
+fn emit(report: netx.model.Report, json: bool) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let code = report.exit_code
+    let no_color = match std.sys.Env.var("NO_COLOR") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let color = std.sys.Stdio.is_tty(1) && !no_color
+    let text = if json {
+        netx.format.render_json(report)
+    } else {
+        netx.format.render_with_color(report, color)
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+        code
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let msg = std.sys.IoKind.message(kind)
+            std.sys.Stdio.eprintln("netx: cannot write ${path}: ${msg}")
+            2u8
+        },
+    }
+}
+
+fn parse_timeout_or_report(text: str) -> Option<u64> needs { std.sys.Stdio } {
+    match netx.util.parse_duration_ns(text) {
+        .Some(ns) => .Some(ns),
+        .None => {
+            std.sys.Stdio.eprintln("netx: invalid timeout '${text}' (use e.g. 500ms, 5s, 2m)")
+            .None
+        },
+    }
+}
+
+fn run_doctor(json: bool, timeout_text: str) -> u8 needs { netx.probe.Probe, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let step_ns = match parse_timeout_or_report(timeout_text) {
+        .Some(ns) => ns,
+        .None => return 2u8,
+    }
+    let timeouts = netx.util.Timeouts.from_step(step_ns, 4)
+    let report = netx.doctor.run_doctor(timeouts)
+    emit(report, json)
+}
+
+fn run_check(target_text: str, json: bool, timeout_text: str) -> u8 needs { netx.probe.Probe, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let step_ns = match parse_timeout_or_report(timeout_text) {
+        .Some(ns) => ns,
+        .None => return 2u8,
+    }
+    let target: netx.check.Target = try { netx.check.parse_target(target_text)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("netx: ${e.message}")
+            return 2u8
+        },
+    }
+    let timeouts = netx.util.Timeouts.from_step(step_ns, 3)
+    let report = netx.check.run_check(target, timeouts)
+    emit(report, json)
+}
+
+fn parse_watch_duration(text: str, label: str) -> Option<u64> needs { std.sys.Stdio } {
+    match netx.util.parse_duration_ns(text) {
+        .Some(ns) => .Some(ns),
+        .None => {
+            std.sys.Stdio.eprintln("netx: invalid ${label} '${text}' (use e.g. 500ms, 5s, 2m)")
+            .None
+        },
+    }
+}
+
+fn parse_optional_timeout(timeout_text: Option<str>) -> Option<Option<u64>> needs { std.sys.Stdio } {
+    match timeout_text {
+        .None => .Some(.None),
+        .Some(text) => match parse_watch_duration(text, "timeout") {
+            .Some(ns) => .Some(.Some(ns)),
+            .None => .None,
+        },
+    }
+}
+
+fn run_diagnose(
+    target_arg: str,
+    bastion: Option<str>,
+    config: Option<str>,
+    timeout_text: Option<str>,
+    json: bool,
+) -> u8 needs { netx.probe.Probe, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let timeout_override = match parse_optional_timeout(timeout_text) {
+        .Some(value) => value,
+        .None => return 2u8,
+    }
+    let spec: netx.diagnose.DiagnoseTarget = try { netx.diagnose.resolve_target(target_arg, bastion, config, timeout_override)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("netx: ${e.message}")
+            return 2u8
+        },
+    }
+    let report = netx.diagnose.run_diagnose_spec(spec)
+    emit(report, json)
+}
+
+fn run_watch(
+    target_arg: str,
+    bastion: Option<str>,
+    config: Option<str>,
+    timeout_text: Option<str>,
+    interval_text: str,
+    duration_text: Option<str>,
+    samples: u64,
+    jsonl: bool,
+) -> u8 needs { netx.probe.Probe, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let timeout_override = match parse_optional_timeout(timeout_text) {
+        .Some(value) => value,
+        .None => return 2u8,
+    }
+    let interval_ns = match parse_watch_duration(interval_text, "interval") {
+        .Some(ns) => ns,
+        .None => return 2u8,
+    }
+    let duration_ns = match duration_text {
+        .None => 0u64,
+        .Some(text) => match parse_watch_duration(text, "duration") {
+            .Some(ns) => ns,
+            .None => return 2u8,
+        },
+    }
+    let spec: netx.diagnose.DiagnoseTarget = try { netx.diagnose.resolve_target(target_arg, bastion, config, timeout_override)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("netx: ${e.message}")
+            return 2u8
+        },
+    }
+    let tty = std.sys.Stdio.is_tty(1)
+    let no_color = match std.sys.Env.var("NO_COLOR") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let interactive = tty && !jsonl
+    let options = netx.watch.WatchOptions {
+        interval_ns,
+        duration_ns,
+        max_samples: samples,
+        jsonl,
+        tty: interactive,
+        color: interactive && !no_color,
+    }
+    netx.watch.run_watch(spec, options)
+}
+
+fn run_cmd(cmd: Cmd) -> u8 needs { netx.probe.Probe, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    match cmd {
+        .Doctor { json, timeout } => run_doctor(json, timeout),
+        .Check { target, json, timeout } => run_check(target, json, timeout),
+        .Diagnose { target, bastion, config, timeout, json } => run_diagnose(target, bastion, config, timeout, json),
+        .Watch { target, bastion, config, timeout, interval, duration, samples, jsonl } => run_watch(target, bastion, config, timeout, interval, duration, samples, jsonl),
+    }
+}
+
+/// Parses argv words (without the program name) and runs one command.
+pub fn run_words(words: Vec<str>) -> u8 needs { netx.probe.Probe, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let cmd: Cmd = try { cli.parse<Cmd>(words)? } catch {
+        u => return cli.report(u),
+    }
+    run_cmd(cmd)
+}
+
+/// Internal bounded-DNS child entry used by Probe.Live.
+fn dns_helper(host: str) -> u8 needs { std.sys.Dns, std.sys.Stdio } {
+    let res: Result<Vec<str>, std.sys.DnsError> = try { std.sys.Dns.resolve(host)? }
+    match res {
+        .Ok(addrs) => {
+            let out = ""
+            for a in addrs {
+                out.push(a)
+                out.push("\n")
+            }
+            try {
+                std.sys.Stdio.write_out(out)?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        },
+        .Err(e) => {
+            let class = netx.util.dns_error_class(e)
+            let text = netx.util.dns_error_text(e)
+            std.sys.Stdio.eprintln("netx_dns_error|${class}|${text}")
+            1u8
+        },
+    }
+}
+
+/// Program entry point.
+pub fn main() -> u8 {
+    provide { std.sys.Host, netx.probe.Probe.Live } {
+        let words = std.os.args()
+        if words.len() == 2 && words[0] == "__netx_dns" {
+            dns_helper(words[1])
+        } else {
+            run_words(words)
+        }
+    }
+}

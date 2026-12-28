@@ -1,0 +1,368 @@
+/// Shared helpers: timeout budget, duration parsing, command quoting and error text.
+namespace netx.util
+
+pub const NS_PER_SEC: u64 = 1_000_000_000
+pub const NS_PER_MS: u64 = 1_000_000
+
+/// Monotonic deadline for one command invocation.
+@derive(Copy)
+pub struct Budget {
+    pub bounded: bool,
+    pub deadline_ns: u64,
+}
+
+/// Starts a budget; `total_ns == 0` means unbounded.
+pub fn Budget.start(total_ns: u64) -> Budget needs { std.sys.Clock } {
+    if total_ns == 0 {
+        return Budget { bounded: false, deadline_ns: 0 }
+    }
+    let now = std.sys.Clock.now()
+    let deadline = if total_ns > std.u64.MAX - now { std.u64.MAX } else { now + total_ns }
+    Budget { bounded: true, deadline_ns: deadline }
+}
+
+/// Remaining nanoseconds, or `.None` for an unbounded budget.
+pub fn Budget.remaining(b: Budget) -> Option<u64> needs { std.sys.Clock } {
+    if !b.bounded {
+        return .None
+    }
+    let now = std.sys.Clock.now()
+    if now >= b.deadline_ns {
+        .Some(0)
+    } else {
+        .Some(b.deadline_ns - now)
+    }
+}
+
+/// Whether a bounded budget has no time left.
+pub fn Budget.exhausted(b: Budget) -> bool needs { std.sys.Clock } {
+    match b.remaining() {
+        .Some(rem) => rem == 0,
+        .None => false,
+    }
+}
+
+/// Timeout to use for a single operation, capped by `step_cap_ns` (0 = no step cap).
+/// Returns 0 when unbounded; callers skip the operation when `Budget.exhausted` is true.
+pub fn Budget.timeout_for(b: Budget, step_cap_ns: u64) -> u64 needs { std.sys.Clock } {
+    match b.remaining() {
+        .None => step_cap_ns,
+        .Some(rem) => {
+            if rem == 0 {
+                0
+            } else if step_cap_ns == 0 || rem < step_cap_ns {
+                rem
+            } else {
+                step_cap_ns
+            }
+        },
+    }
+}
+
+/// Per-step and overall timeout configuration.
+@derive(Copy)
+pub struct Timeouts {
+    pub step_ns: u64,
+    pub overall_ns: u64,
+}
+
+/// Builds timeouts from a per-step value and a multiplier of steps.
+pub fn Timeouts.from_step(step_ns: u64, steps: u64) -> Timeouts {
+    let factor = if steps < 1 { 1 } else { steps }
+    let overall = if step_ns > std.u64.MAX / factor { std.u64.MAX } else { step_ns * factor }
+    Timeouts { step_ns, overall_ns: overall }
+}
+
+/// Parses `500ms`, `5s`, `2m` into nanoseconds; `.None` when malformed or zero.
+pub fn parse_duration_ns(text: str) -> Option<u64> {
+    let s = text.trim()
+    let n = s.len()
+    if n < 2 {
+        return .None
+    }
+    if s.ends_with("ms") {
+        let num = try { std.num.parse_u64(s[0..n - 2])? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if num == 0 || num > std.u64.MAX / NS_PER_MS {
+            return .None
+        }
+        return .Some(num * NS_PER_MS)
+    }
+    if s.ends_with("s") {
+        let num = try { std.num.parse_u64(s[0..n - 1])? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if num == 0 || num > std.u64.MAX / NS_PER_SEC {
+            return .None
+        }
+        return .Some(num * NS_PER_SEC)
+    }
+    if s.ends_with("m") {
+        let num = try { std.num.parse_u64(s[0..n - 1])? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if num == 0 || num > std.u64.MAX / (60 * NS_PER_SEC) {
+            return .None
+        }
+        return .Some(num * 60 * NS_PER_SEC)
+    }
+    .None
+}
+
+/// Formats seconds (with three fractional digits) for curl timeouts.
+pub fn seconds_text(ns: u64) -> str {
+    let secs = ns / NS_PER_SEC
+    let ms = (ns % NS_PER_SEC) / NS_PER_MS
+    let frac = if ms < 10 {
+        "00${ms}"
+    } else if ms < 100 {
+        "0${ms}"
+    } else {
+        "${ms}"
+    }
+    "${secs}.${frac}"
+}
+
+/// Ceiling of a duration in whole seconds, at least 1, for ssh/curl/nc integer flags.
+pub fn ceil_seconds(ns: u64) -> u64 {
+    if ns == 0 {
+        return 1
+    }
+    let secs = ns / NS_PER_SEC
+    if ns % NS_PER_SEC == 0 { if secs < 1 { 1 } else { secs } } else { secs + 1 }
+}
+
+fn is_safe_arg_byte(b: u8) -> bool {
+    let lower_a: u8 = 'a'
+    let lower_z: u8 = 'z'
+    let upper_a: u8 = 'A'
+    let upper_z: u8 = 'Z'
+    let digit_0: u8 = '0'
+    let digit_9: u8 = '9'
+    let dash: u8 = '-'
+    let underscore: u8 = '_'
+    let dot: u8 = '.'
+    let slash: u8 = '/'
+    let colon: u8 = ':'
+    let at: u8 = '@'
+    let comma: u8 = ','
+    let equals: u8 = '='
+    let plus: u8 = '+'
+    let percent: u8 = '%'
+    (b >= lower_a && b <= lower_z)
+        || (b >= upper_a && b <= upper_z)
+        || (b >= digit_0 && b <= digit_9)
+        || b == dash
+        || b == underscore
+        || b == dot
+        || b == slash
+        || b == colon
+        || b == at
+        || b == comma
+        || b == equals
+        || b == plus
+        || b == percent
+}
+
+/// Quotes one argument for shell-like display in command evidence.
+pub fn quote_arg(arg: str) -> str {
+    if arg.len() == 0 {
+        return "''"
+    }
+    let safe = true
+    for i in 0..arg.len() {
+        if !is_safe_arg_byte(arg.byte(i)) {
+            safe = false
+        }
+    }
+    if safe {
+        return arg.clone()
+    }
+    let out = "'"
+    let start = 0u64
+    let quote: u8 = 39u8
+    for i in 0..arg.len() {
+        if arg.byte(i) == quote {
+            if i > start {
+                out.push(arg[start..i])
+            }
+            out.push("'\\''")
+            start = i + 1
+        }
+    }
+    if start < arg.len() {
+        out.push(arg[start..arg.len()])
+    }
+    out.push("'")
+    out
+}
+
+/// Human-readable command line for evidence (`ssh prod 'nc ...'`).
+pub fn command_line(program: str, args: Vec<str>) -> str {
+    let out = quote_arg(program)
+    for a in args {
+        out.push(" ")
+        out.push(quote_arg(a))
+    }
+    out
+}
+
+/// Builds a command with args and a hard process timeout (`0` = none).
+pub fn make_command(program: str, args: Vec<str>, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if timeout_ns > 0 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    cmd
+}
+
+/// Runs a command through Probe.
+pub fn run_command(program: str, args: Vec<str>, timeout_ns: u64) -> std.sys.Output
+    needs { netx.probe.Probe }
+    fails { std.sys.IoError } {
+    let cmd = make_command(program, args, timeout_ns)
+    netx.probe.Probe.run(cmd)?
+}
+
+/// Exit code as an integer when the process exited with a code.
+pub fn exit_code_of(status: std.sys.Exit) -> Option<i64> {
+    match status {
+        .Code { code } => .Some(code.to_i64()),
+        _ => .None,
+    }
+}
+
+/// Whether a process exited with code zero.
+pub fn exited_zero(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+/// Text for a process exit status.
+pub fn exit_status_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit code ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "unknown exit status",
+    }
+}
+
+/// Attaches a command line, exit code and non-empty raw stdout/stderr to a check result.
+pub fn attach_output_evidence(
+    move c: netx.model.CheckResult,
+    command: str,
+    out: std.sys.Output,
+) -> netx.model.CheckResult {
+    c.command = .Some(command.clone())
+    c.exit_code = exit_code_of(out.status)
+    if !out.stdout.is_empty() {
+        c.stdout = .Some(out.stdout.clone())
+    }
+    if !out.stderr.is_empty() {
+        c.stderr = .Some(out.stderr.clone())
+    }
+    c
+}
+
+fn lower_ascii_byte(b: u8) -> u8 {
+    let upper_a: u8 = 'A'
+    let upper_z: u8 = 'Z'
+    let delta: u8 = 32
+    if b >= upper_a && b <= upper_z { b + delta } else { b }
+}
+
+/// ASCII case-insensitive substring check, used for classifying tool stderr.
+pub fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let last = haystack.len() - needle.len()
+    let i = 0u64
+    while i <= last {
+        let matched = true
+        for j in 0..needle.len() {
+            if lower_ascii_byte(haystack.byte(i + j)) != lower_ascii_byte(needle.byte(j)) {
+                matched = false
+            }
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Raw text for a std.sys.IoError, preserving kind and path.
+pub fn io_error_text(err: std.sys.IoError) -> str {
+    let msg = std.sys.IoKind.message(err.kind)
+    if err.path.is_empty() {
+        msg
+    } else {
+        "${msg} (${err.path})"
+    }
+}
+
+/// Classification for a TCP connect IoError.
+pub fn tcp_error_class(err: std.sys.IoError) -> str {
+    match err.kind {
+        .TimedOut => "tcp_timeout",
+        .Other { code } if code == std.os.ECONNREFUSED => "tcp_refused",
+        .Other { code } if code == std.os.ETIMEDOUT => "tcp_timeout",
+        .Other { code } if code == std.os.EHOSTUNREACH => "tcp_host_unreachable",
+        .Other { code } if code == std.os.ENETUNREACH => "tcp_network_unreachable",
+        .Denied | .NotPermitted => "tcp_permission_denied",
+        .WouldBlock => "tcp_timeout",
+        _ => "tcp_error",
+    }
+}
+
+/// Human summary for a TCP connect IoError.
+pub fn tcp_error_summary(err: std.sys.IoError) -> str {
+    match err.kind {
+        .TimedOut => "connection timed out",
+        .Other { code } if code == std.os.ECONNREFUSED => "connection refused",
+        .Other { code } if code == std.os.ETIMEDOUT => "connection timed out",
+        .Other { code } if code == std.os.EHOSTUNREACH => "no route to host",
+        .Other { code } if code == std.os.ENETUNREACH => "network unreachable",
+        .Denied | .NotPermitted => "permission denied",
+        .WouldBlock => "connection would block",
+        _ => std.sys.IoKind.message(err.kind),
+    }
+}
+
+/// Classification for a DnsError.
+pub fn dns_error_class(err: std.sys.DnsError) -> str {
+    match err {
+        .InvalidHost { .. } => "dns_invalid_host",
+        .NotFound { .. } => "dns_not_found",
+        .TemporaryFailure { .. } => "dns_temporary_failure",
+        .ServerFailure { .. } => "dns_server_failure",
+        .OutOfMemory { .. } => "dns_out_of_memory",
+        .Platform { .. } => "dns_platform_error",
+    }
+}
+
+/// Raw text for a DnsError, including host and code when present.
+pub fn dns_error_text(err: std.sys.DnsError) -> str {
+    match err {
+        .InvalidHost { host } => "invalid host: ${host}",
+        .NotFound { host } => "host not found: ${host}",
+        .TemporaryFailure { host } => "temporary DNS failure: ${host}",
+        .ServerFailure { host } => "DNS server failure: ${host}",
+        .OutOfMemory { host } => "DNS resolver out of memory: ${host}",
+        .Platform { host, code } => "DNS platform error for ${host}: code ${code}",
+    }
+}

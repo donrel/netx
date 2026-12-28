@@ -1,0 +1,9 @@
+# Built binary
+/netx
+
+# Local product concept draft (not published)
+/netx-product-concept.md
+
+# OS / editor files
+.DS_Store
+*.swp

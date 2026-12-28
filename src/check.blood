@@ -1,0 +1,1022 @@
+/// `netx check`: domain, host:port and HTTP(S) URL checks.
+namespace netx.check
+
+@derive(std.Show)
+pub struct TargetError {
+    pub message: str,
+}
+
+@derive(Copy, Eq)
+pub enum TargetKind {
+    Domain,
+    HostPort,
+    Url,
+}
+
+pub struct Target {
+    pub kind: TargetKind,
+    pub raw: str,
+    pub host: str,
+    pub port: u16,
+    pub scheme: str,
+}
+
+const CURL_WRITE_OUT: str = r"%{http_code}\n%{remote_ip}\n%{remote_port}\n%{time_namelookup}\n%{time_connect}\n%{time_appconnect}\n%{time_starttransfer}\n%{time_total}\n%{scheme}\n%{url_effective}\n"
+
+fn has_whitespace(s: str) -> bool {
+    let space: u8 = 32
+    let del: u8 = 127
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= space || b == del {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_port(text: str) -> u16 fails { TargetError } {
+    let n: u64 = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => fail TargetError { message: "invalid port '${text}'" },
+        std.Overflow { .. } => fail TargetError { message: "port '${text}' is out of range" },
+    }
+    if n < 1 || n > 65535 {
+        fail TargetError { message: "port must be between 1 and 65535" }
+    }
+    n.to_u16()
+}
+
+/// Whether `host` parses as an IPv4 literal.
+pub fn is_ipv4_literal(host: str) -> bool {
+    let r: Result<std.sys.Ipv4Addr, std.Malformed> = try { std.sys.Ipv4Addr.parse(host)? }
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Whether `host` parses as an IPv6 literal.
+pub fn is_ipv6_literal(host: str) -> bool {
+    let r: Result<std.sys.Ipv6Addr, std.Malformed> = try { std.sys.Ipv6Addr.parse(host)? }
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn is_ip_literal(host: str) -> bool {
+    is_ipv4_literal(host) || is_ipv6_literal(host)
+}
+
+/// Parses a check target into domain, host:port or http(s) URL.
+pub fn parse_target(raw: str) -> Target fails { TargetError } {
+    if raw.is_empty() {
+        fail TargetError { message: "target must not be empty" }
+    }
+    if has_whitespace(raw) {
+        fail TargetError { message: "target must not contain whitespace" }
+    }
+
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        let https = raw.starts_with("https://")
+        let scheme = if https { "https" } else { "http" }
+        let offset: u64 = if https { 8 } else { 7 }
+        let end = raw.len()
+        for i in offset..raw.len() {
+            let b = raw.byte(i)
+            let slash: u8 = '/'
+            let question: u8 = '?'
+            let hash: u8 = '#'
+            if b == slash || b == question || b == hash {
+                end = i
+                break
+            }
+        }
+        if end <= offset {
+            fail TargetError { message: "URL is missing a host" }
+        }
+        let host = raw[offset..end]
+        if host.is_empty() {
+            fail TargetError { message: "URL is missing a host" }
+        }
+        let target: Target = Target {
+            kind: .Url,
+            raw: raw.clone(),
+            host: host.clone(),
+            port: 0,
+            scheme: scheme.clone(),
+        }
+        return target
+    }
+
+    let colon: u8 = ':'
+    let colon_count = 0u64
+    let first_colon = 0u64
+    for i in 0..raw.len() {
+        if raw.byte(i) == colon {
+            if colon_count == 0 {
+                first_colon = i
+            }
+            colon_count += 1
+        }
+    }
+    if colon_count > 0 {
+        // Reject other URL schemes explicitly.
+        let has_scheme_slashes = false
+        if raw.len() >= 3 {
+            for i in 0..raw.len() - 2 {
+                let slash: u8 = '/'
+                if raw.byte(i) == colon && raw.byte(i + 1) == slash && raw.byte(i + 2) == slash {
+                    has_scheme_slashes = true
+                }
+            }
+        }
+        if has_scheme_slashes {
+            fail TargetError { message: "unsupported URL scheme (only http and https are supported)" }
+        }
+    }
+
+    if raw.starts_with("[") {
+        let close_found = false
+        let close = 0u64
+        for i in 1..raw.len() {
+            if raw.byte(i) == ']' {
+                let close_byte: u8 = ']'
+                if raw.byte(i) == close_byte && !close_found {
+                    close_found = true
+                    close = i
+                }
+            }
+        }
+        if !close_found || close + 2 > raw.len() {
+            fail TargetError { message: "invalid bracketed IPv6 address (expected [addr]:port)" }
+        }
+        if raw.byte(close + 1) != colon {
+            fail TargetError { message: "invalid bracketed IPv6 address (expected [addr]:port)" }
+        }
+        let host = raw[1..close]
+        if !is_ipv6_literal(host) {
+            fail TargetError { message: "invalid IPv6 address '${host}'" }
+        }
+        let port = parse_port(raw[close + 2..raw.len()])?
+        return Target {
+            kind: .HostPort,
+            raw: raw.clone(),
+            host: host.clone(),
+            port,
+            scheme: "",
+        }
+    }
+
+    if colon_count == 1 {
+        let host = raw[0..first_colon]
+        if host.is_empty() {
+            fail TargetError { message: "target is missing a host before ':'" }
+        }
+        if !netx.config.valid_target_host(host) {
+            fail TargetError { message: "host '${host}' contains unsupported characters" }
+        }
+        let port = parse_port(raw[first_colon + 1..raw.len()])?
+        return Target {
+            kind: .HostPort,
+            raw: raw.clone(),
+            host: host.clone(),
+            port,
+            scheme: "",
+        }
+    }
+
+    if colon_count > 1 {
+        if is_ipv6_literal(raw) {
+            return Target {
+                kind: .Domain,
+                raw: raw.clone(),
+                host: raw.clone(),
+                port: 0,
+                scheme: "",
+            }
+        }
+        fail TargetError { message: "invalid target (use [ipv6]:port for IPv6 with a port)" }
+    }
+
+    if !netx.config.valid_target_host(raw) {
+        fail TargetError { message: "host '${raw}' contains unsupported characters" }
+    }
+    Target {
+        kind: .Domain,
+        raw: raw.clone(),
+        host: raw.clone(),
+        port: 0,
+        scheme: "",
+    }
+}
+
+/// Result of a DNS check together with resolved addresses for later stages.
+pub struct DnsOutcome {
+    pub check: netx.model.CheckResult,
+    pub addresses: Vec<str>,
+    pub usable: bool,
+}
+
+fn dns_skipped(name: str, required: bool, location: str, target: str, reason: str, class: str) -> netx.model.CheckResult needs { std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    let c = netx.model.finish_check(name, .Skip, required, "", location, target, timing, reason.clone())
+    c.error_class = .Some(class.clone())
+    c.error = .Some(reason.clone())
+    c
+}
+
+fn dns_summary_for_class(class: str) -> str {
+    if class == "dns_invalid_host" {
+        "DNS resolution failed: invalid host"
+    } else if class == "dns_not_found" {
+        "DNS resolution failed: host not found"
+    } else if class == "dns_temporary_failure" {
+        "DNS resolution failed: temporary failure"
+    } else if class == "dns_server_failure" {
+        "DNS resolution failed: server failure"
+    } else if class == "dns_out_of_memory" {
+        "DNS resolution failed: out of memory"
+    } else if class == "dns_platform_error" {
+        "DNS resolution failed: platform error"
+    } else if class == "dns_timeout" {
+        "DNS resolution timed out"
+    } else if class == "dns_empty_answer" {
+        "DNS resolution returned no addresses"
+    } else if class == "dns_command_failed" {
+        "DNS resolution command failed"
+    } else {
+        "DNS resolution failed"
+    }
+}
+
+/// Resolves `host` through Probe and reports a DNS check.
+pub fn check_dns(
+    host: str,
+    required: bool,
+    location: str,
+    target: str,
+    budget: netx.util.Budget,
+    step_cap_ns: u64,
+) -> DnsOutcome needs { netx.probe.Probe, std.sys.Clock } {
+    let literal = is_ip_literal(host)
+    if literal {
+        let timing = netx.model.start_timing()
+        let c = netx.model.finish_check("DNS", .Skip, false, "", location, target, timing, "literal address; DNS lookup not needed")
+        let addrs: Vec<str> = [host.clone()]
+        c.details.push(netx.model.Detail { label: "address", value: host.clone() })
+        return DnsOutcome { check: c, addresses: addrs, usable: true }
+    }
+    if budget.exhausted() {
+        let c = dns_skipped("DNS", required, location, target, "skipped: overall timeout budget exhausted", "timeout_budget_exhausted")
+        return DnsOutcome { check: c, addresses: [], usable: false }
+    }
+    let timing = netx.model.start_timing()
+    let timeout_ns = budget.timeout_for(step_cap_ns)
+    let res = netx.probe.Probe.dns_resolve(host, timeout_ns)
+    let ok = res.ok
+    let addrs = res.addresses
+    let error_class = res.error_class
+    let error = res.error
+    if ok && addrs.len() > 0 {
+        let v4: Vec<str> = []
+        let v6: Vec<str> = []
+        for a in addrs {
+            if is_ipv6_literal(a) {
+                v6.push(a.clone())
+            } else {
+                v4.push(a.clone())
+            }
+        }
+        let summary = "${addrs.len()} address(es) resolved"
+        let c = netx.model.finish_check("DNS", .Pass, required, "", location, target, timing, summary)
+        if v4.len() > 0 {
+            c.details.push(netx.model.Detail { label: "IPv4", value: std.text.join(v4, ", ") })
+        }
+        if v6.len() > 0 {
+            c.details.push(netx.model.Detail { label: "IPv6", value: std.text.join(v6, ", ") })
+        }
+        DnsOutcome { check: c, addresses: addrs, usable: true }
+    } else {
+        let class = if error_class.is_empty() { "dns_empty_answer" } else { error_class.clone() }
+        let summary = dns_summary_for_class(class)
+        let c = netx.model.finish_check("DNS", .Fail, required, "", location, target, timing, summary)
+        c.error_class = .Some(class)
+        c.error = .Some(if error.is_empty() { "resolver returned no addresses" } else { error })
+        DnsOutcome { check: c, addresses: [], usable: false }
+    }
+}
+
+/// Route information parsed from a local route command.
+pub struct RouteInfo {
+    pub interface: str,
+    pub gateway: str,
+}
+
+/// Parses macOS `route -n get` output (`interface:` / `gateway:` lines).
+pub fn parse_macos_route(text: str) -> RouteInfo {
+    let iface = ""
+    let gateway = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("interface:") && t.len() > 10 {
+            iface = t[10..t.len()].trim().clone()
+        } else if t.starts_with("gateway:") && t.len() > 8 {
+            gateway = t[8..t.len()].trim().clone()
+        }
+    }
+    RouteInfo { interface: iface, gateway }
+}
+
+/// Parses `ip route` / `ip route get` output (`dev` / `via` tokens).
+pub fn parse_linux_route(text: str) -> RouteInfo {
+    let iface = ""
+    let gateway = ""
+    let prev = ""
+    for line in text.lines() {
+        for tok in line.split_whitespace() {
+            if prev == "via" {
+                gateway = tok.clone()
+            } else if prev == "dev" {
+                iface = tok.clone()
+            }
+            prev = tok.clone()
+        }
+    }
+    RouteInfo { interface: iface, gateway }
+}
+
+/// Formats interface/gateway route evidence.
+pub fn route_summary(info: RouteInfo) -> str {
+    if info.interface.is_empty() {
+        return ""
+    }
+    if info.gateway.is_empty() {
+        "${info.interface} (direct)"
+    } else {
+        "${info.interface} → ${info.gateway}"
+    }
+}
+
+fn local_route_check(platform: str, ip: str, budget: netx.util.Budget, step_cap_ns: u64) -> netx.model.CheckResult needs { netx.probe.Probe, std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    if platform != "macos" && platform != "linux" {
+        let c = netx.model.finish_check("Route", .Skip, false, "", "local", ip, timing, "route lookup is not implemented for platform '${platform}'")
+        c.error_class = .Some("route_unsupported")
+        return c
+    }
+    if budget.exhausted() {
+        let c = netx.model.finish_check("Route", .Skip, false, "", "local", ip, timing, "skipped: overall timeout budget exhausted")
+        c.error_class = .Some("timeout_budget_exhausted")
+        return c
+    }
+    let program = if platform == "macos" { "route" } else { "ip" }
+    let args: Vec<str> = if platform == "macos" { ["-n", "get", ip.clone()] } else { ["route", "get", ip.clone()] }
+    let cmd_text = netx.util.command_line(program, args)
+    let timeout_ns = budget.timeout_for(step_cap_ns)
+    let res: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command(program, args, timeout_ns))? }
+    match res {
+        .Ok(out) => {
+            let ok_exit = netx.util.exited_zero(out.status)
+            let info = if platform == "macos" { parse_macos_route(out.stdout) } else { parse_linux_route(out.stdout) }
+            if ok_exit && !info.interface.is_empty() {
+                let c = netx.model.finish_check("Route", .Pass, false, "", "local", ip, timing, route_summary(info))
+                c.command = .Some(cmd_text)
+                c.exit_code = netx.util.exit_code_of(out.status)
+                c.details.push(netx.model.Detail { label: "interface", value: info.interface })
+                if !info.gateway.is_empty() {
+                    c.details.push(netx.model.Detail { label: "gateway", value: info.gateway })
+                }
+                return c
+            }
+            let summary = if ok_exit { "route lookup output could not be parsed" } else { "route lookup failed" }
+            let c = netx.model.finish_check("Route", .Warn, false, "", "local", ip, timing, summary)
+            c.command = .Some(cmd_text)
+            c.exit_code = netx.util.exit_code_of(out.status)
+            c.error_class = .Some(if ok_exit { "route_parse_failed" } else { "route_lookup_failed" })
+            let err_text = out.stderr.trim()
+            c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+            if !out.stdout.is_empty() {
+                c.stdout = .Some(out.stdout.clone())
+            }
+            if !out.stderr.is_empty() {
+                c.stderr = .Some(out.stderr.clone())
+            }
+            c
+        },
+        .Err(err) => {
+            let timed_out = match err.kind { .TimedOut => true, _ => false }
+            let summary = if timed_out { "route lookup timed out" } else { "route lookup unavailable" }
+            let c = netx.model.finish_check("Route", .Warn, false, "", "local", ip, timing, summary)
+            c.command = .Some(cmd_text)
+            c.error_class = .Some(if timed_out { "route_timeout" } else { "route_unavailable" })
+            c.error = .Some(netx.util.io_error_text(err))
+            c
+        },
+    }
+}
+
+fn tcp_skipped(host: str, port: u16, required: bool, location: str, reason: str, class: str) -> netx.model.CheckResult needs { std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    let target = "${host}:${port}"
+    let c = netx.model.finish_check("TCP", .Skip, required, "", location, target, timing, reason.clone())
+    c.error_class = .Some(class.clone())
+    c.error = .Some(reason.clone())
+    c
+}
+
+/// Connects to resolved addresses in order, bounded by the budget.
+pub fn check_tcp(
+    host: str,
+    port: u16,
+    addresses: Vec<str>,
+    required: bool,
+    location: str,
+    budget: netx.util.Budget,
+    step_cap_ns: u64,
+) -> netx.model.CheckResult needs { netx.probe.Probe, std.sys.Clock } {
+    if addresses.len() == 0 {
+        return tcp_skipped(host, port, required, location, "skipped: no address to connect to", "no_address")
+    }
+    let timing = netx.model.start_timing()
+    if budget.exhausted() {
+        return tcp_skipped(host, port, required, location, "skipped: overall timeout budget exhausted", "timeout_budget_exhausted")
+    }
+    let target_text = "${host}:${port}"
+    let attempts: Vec<str> = []
+    let succeeded = false
+    let connected = ""
+    let last_err: Option<std.sys.IoError> = .None
+    let invalid_address = false
+    let exhausted = false
+    let i = 0u64
+    while i < addresses.len() && !succeeded {
+        if budget.exhausted() {
+            exhausted = true
+            break
+        }
+        let addr_text = addresses[i]
+        let parse_res: Result<std.sys.SocketAddr, std.Malformed> = try { std.sys.SocketAddr.parse_ip(addr_text, port)? }
+        match parse_res {
+            .Ok(sa) => {
+                let timeout_ns = budget.timeout_for(step_cap_ns)
+                let conn_res: Result<(), std.sys.IoError> = try { netx.probe.Probe.tcp_connect(sa, timeout_ns)? }
+                match conn_res {
+                    .Ok(_) => {
+                        succeeded = true
+                        connected = addr_text.clone()
+                    },
+                    .Err(err) => {
+                        attempts.push("${addr_text}:${port} — ${netx.util.tcp_error_summary(err)}")
+                        last_err = .Some(err)
+                    },
+                }
+            },
+            .Err(_) => {
+                invalid_address = true
+                attempts.push("${addr_text}:${port} — invalid address")
+            },
+        }
+        i += 1
+    }
+    if succeeded {
+        let target = "${connected}:${port}"
+        let summary = "connected to ${connected}:${port}"
+        let c = netx.model.finish_check("TCP", .Pass, required, "", location, target, timing, summary)
+        if attempts.len() > 0 {
+            let n = 0u64
+            for a in attempts {
+                n += 1
+                c.details.push(netx.model.Detail { label: "previous attempt ${n}", value: a.clone() })
+            }
+        }
+        return c
+    }
+    if attempts.len() == 0 {
+        let reason = if exhausted {
+            "skipped: overall timeout budget exhausted"
+        } else if invalid_address {
+            "skipped: no valid address to connect to"
+        } else {
+            "skipped: no connection attempted"
+        }
+        let class = if exhausted { "timeout_budget_exhausted" } else { "no_address" }
+        return tcp_skipped(host, port, required, location, reason, class)
+    }
+    match last_err {
+        .Some(err) => {
+            let summary = "TCP connection failed: ${netx.util.tcp_error_summary(err)}"
+            let c = netx.model.finish_check("TCP", .Fail, required, "", location, target_text, timing, summary)
+            c.error_class = .Some(netx.util.tcp_error_class(err))
+            c.error = .Some(netx.util.io_error_text(err))
+            let n = 0u64
+            for a in attempts {
+                n += 1
+                c.details.push(netx.model.Detail { label: "attempt ${n}", value: a.clone() })
+            }
+            if exhausted {
+                c.details.push(netx.model.Detail { label: "budget", value: "overall timeout budget exhausted" })
+            }
+            c
+        },
+        .None => {
+            let c = netx.model.finish_check("TCP", .Fail, required, "", location, target_text, timing, "TCP connection failed")
+            c.error_class = .Some("tcp_invalid_address")
+            c.error = .Some("no resolved address could be parsed")
+            c
+        },
+    }
+}
+
+fn parse_seconds_ms(s: str) -> u64 {
+    let res: Result<f64, std.Malformed> = try { std.num.parse_f64(s.trim())? }
+    match res {
+        .Ok(v) => if v <= 0.0 { 0 } else { ((v * 1000.0) + 0.5).to_u64() },
+        .Err(_) => 0,
+    }
+}
+
+fn parse_u64_int(s: str) -> u64 {
+    try {
+        std.num.parse_u64(s.trim())?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+struct CurlMetrics {
+    parsed: bool = false,
+    http_code: u64 = 0,
+    remote_ip: str = "",
+    remote_port: u64 = 0,
+    dns_ms: u64 = 0,
+    connect_ms: u64 = 0,
+    appconnect_ms: u64 = 0,
+    starttransfer_ms: u64 = 0,
+    total_ms: u64 = 0,
+    scheme: str = "",
+    effective_url: str = "",
+}
+
+fn parse_curl_metrics(stdout: str) -> CurlMetrics {
+    let lines = stdout.lines()
+    if lines.len() < 10 {
+        return CurlMetrics {}
+    }
+    let http_code = parse_u64_int(lines[0])
+    let remote_ip = lines[1].trim().clone()
+    let remote_port = parse_u64_int(lines[2])
+    let dns_ms = parse_seconds_ms(lines[3])
+    let connect_ms = parse_seconds_ms(lines[4])
+    let appconnect_ms = parse_seconds_ms(lines[5])
+    let starttransfer_ms = parse_seconds_ms(lines[6])
+    let total_ms = parse_seconds_ms(lines[7])
+    let scheme = lines[8].trim().clone()
+    let effective_url = lines[9].trim().clone()
+    CurlMetrics {
+        parsed: true,
+        http_code,
+        remote_ip,
+        remote_port,
+        dns_ms,
+        connect_ms,
+        appconnect_ms,
+        starttransfer_ms,
+        total_ms,
+        scheme,
+        effective_url,
+    }
+}
+
+fn lower_byte(b: u8) -> u8 {
+    let upper_a: u8 = 'A'
+    let upper_z: u8 = 'Z'
+    let delta: u8 = 32
+    if b >= upper_a && b <= upper_z { b + delta } else { b }
+}
+
+fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let last = haystack.len() - needle.len()
+    let i = 0u64
+    while i <= last {
+        let matched = true
+        for j in 0..needle.len() {
+            if lower_byte(haystack.byte(i + j)) != lower_byte(needle.byte(j)) {
+                matched = false
+            }
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+fn curl_args(url: str, timeout_ns: u64) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("--silent")
+    args.push("--show-error")
+    args.push("--output")
+    args.push("/dev/null")
+    args.push("--write-out")
+    args.push(CURL_WRITE_OUT.clone())
+    if timeout_ns > 0 {
+        let curl_ns = if timeout_ns > 200_000_000 {
+            timeout_ns - 100_000_000
+        } else if timeout_ns > 2_000_000 {
+            timeout_ns - 1_000_000
+        } else {
+            timeout_ns
+        }
+        let limit = netx.util.seconds_text(curl_ns)
+        args.push("--connect-timeout")
+        args.push(limit.clone())
+        args.push("--max-time")
+        args.push(limit)
+    }
+    args.push(url.clone())
+    args
+}
+
+fn attach_curl_evidence(
+    move c: netx.model.CheckResult,
+    command: str,
+    exit_code: Option<i64>,
+    stdout: str,
+    stderr: str,
+) -> netx.model.CheckResult {
+    c.command = .Some(command.clone())
+    c.exit_code = exit_code
+    if !stdout.is_empty() {
+        c.stdout = .Some(stdout.clone())
+    }
+    if !stderr.is_empty() {
+        c.stderr = .Some(stderr.clone())
+    }
+    c
+}
+
+fn add_timing_details(mut c: netx.model.CheckResult, m: CurlMetrics) {
+    c.details.push(netx.model.Detail { label: "dns_ms", value: "${m.dns_ms}" })
+    c.details.push(netx.model.Detail { label: "tcp_ms", value: "${m.connect_ms}" })
+    if m.scheme == "https" {
+        c.details.push(netx.model.Detail { label: "tls_ms", value: "${m.appconnect_ms}" })
+    }
+    c.details.push(netx.model.Detail { label: "starttransfer_ms", value: "${m.starttransfer_ms}" })
+    c.details.push(netx.model.Detail { label: "total_ms", value: "${m.total_ms}" })
+    if !m.remote_ip.is_empty() {
+        c.details.push(netx.model.Detail { label: "remote_ip", value: m.remote_ip.clone() })
+    }
+    if m.remote_port > 0 {
+        c.details.push(netx.model.Detail { label: "remote_port", value: "${m.remote_port}" })
+    }
+    if !m.effective_url.is_empty() {
+        c.details.push(netx.model.Detail { label: "url", value: m.effective_url.clone() })
+    }
+}
+
+fn check_url(target: Target, timeouts: netx.util.Timeouts, budget: netx.util.Budget) -> Vec<netx.model.CheckResult> needs { netx.probe.Probe, std.sys.Clock } {
+    let checks: Vec<netx.model.CheckResult> = []
+    if budget.exhausted() {
+        let timing = netx.model.start_timing()
+        let c = netx.model.finish_check("HTTP", .Skip, true, "", "local", target.raw.clone(), timing, "skipped: overall timeout budget exhausted")
+        c.error_class = .Some("timeout_budget_exhausted")
+        c.error = .Some("overall timeout budget exhausted before HTTP request")
+        checks.push(c)
+        return checks
+    }
+    let timing = netx.model.start_timing()
+    let timeout_ns = budget.timeout_for(timeouts.step_ns)
+    let args = curl_args(target.raw, timeout_ns)
+    let cmd_text = netx.util.command_line("curl", args)
+    let res: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command("curl", args, timeout_ns))? }
+    match res {
+        .Err(err) => {
+            let timed_out = match err.kind { .TimedOut => true, _ => false }
+            let missing = match err.kind { .NotFound => true, _ => false }
+            let status: netx.model.Status = if missing { .Skip } else { .Fail }
+            let class = if missing { "tool_missing" } else if timed_out { "timeout" } else { "command_failed" }
+            let summary = if missing { "curl not found" } else if timed_out { "curl timed out" } else { "failed to run curl" }
+            let c = netx.model.finish_check("HTTP", status, true, "", "local", target.raw.clone(), timing, summary)
+            c.error_class = .Some(class)
+            c.error = .Some(netx.util.io_error_text(err))
+            c.command = .Some(cmd_text)
+            checks.push(c)
+            return checks
+        },
+        .Ok(out) => {
+            let exit_opt = netx.util.exit_code_of(out.status)
+            let code_exit = match out.status { .Code { code } => code.to_i64(), _ => -1i64 }
+            let exit_zero = netx.util.exited_zero(out.status)
+            let stderr_trim = out.stderr.trim()
+            let raw_err = if !stderr_trim.is_empty() {
+                stderr_trim.clone()
+            } else {
+                netx.util.exit_status_text(out.status)
+            }
+            let metrics = parse_curl_metrics(out.stdout)
+
+            // URL-level curl errors (unsupported protocol / malformed URL).
+            if code_exit == 1 || code_exit == 3 {
+                let c = netx.model.finish_check("HTTP", .Fail, true, "", "local", target.raw.clone(), timing, "curl rejected the target URL")
+                c.error_class = .Some("invalid_url")
+                c.error = .Some(raw_err)
+                let c2 = attach_curl_evidence(move c, cmd_text, exit_opt, out.stdout.clone(), out.stderr.clone())
+                checks.push(c2)
+                return checks
+            }
+            if !metrics.parsed {
+                let status: netx.model.Status = if exit_zero { .Unknown } else { .Fail }
+                let c = netx.model.finish_check("HTTP", status, true, "", "local", target.raw.clone(), timing, "curl output could not be parsed")
+                c.error_class = .Some("curl_output_unparsed")
+                c.error = .Some(raw_err)
+                let c2 = attach_curl_evidence(move c, cmd_text, exit_opt, out.stdout.clone(), out.stderr.clone())
+                checks.push(c2)
+                return checks
+            }
+
+            let m = metrics
+            let https = m.scheme == "https" || target.scheme == "https"
+            let dns_failed = code_exit == 6
+            let later_reached = exit_zero
+                || !m.remote_ip.is_empty()
+                || m.connect_ms > 0
+                || m.appconnect_ms > 0
+                || m.starttransfer_ms > 0
+                || m.http_code > 0
+                || (code_exit != 6 && code_exit != 28)
+            let dns_ok = !dns_failed && later_reached
+
+            if dns_failed {
+                let c = netx.model.finish_check("DNS", .Fail, true, "", "local", target.raw.clone(), timing, "DNS resolution failed (curl exit 6)")
+                c.duration_ms = m.dns_ms
+                c.error_class = .Some("dns_resolution_failed")
+                c.error = .Some(raw_err.clone())
+                add_timing_details(mut c, m)
+                checks.push(attach_curl_evidence(move c, cmd_text.clone(), exit_opt, out.stdout.clone(), out.stderr.clone()))
+            } else if dns_ok {
+                let peer = if m.remote_ip.is_empty() { "" } else { " · peer ${m.remote_ip}:${m.remote_port}" };
+                let summary = "curl DNS lookup · ${m.dns_ms} ms${peer}"
+                let c = netx.model.finish_check("DNS", .Pass, true, "", "local", target.raw.clone(), timing, summary)
+                c.duration_ms = m.dns_ms
+                checks.push(attach_curl_evidence(move c, cmd_text.clone(), exit_opt, out.stdout.clone(), out.stderr.clone()))
+            } else {
+                let timed_out = code_exit == 28
+                let class = if timed_out { "request_timeout" } else { "dns_unconfirmed" }
+                let summary = if timed_out { "curl timed out before DNS/connection progressed" } else { "could not confirm DNS stage from curl output" }
+                let status: netx.model.Status = if timed_out { .Fail } else { .Unknown }
+                let c = netx.model.finish_check("DNS", status, true, "", "local", target.raw.clone(), timing, summary)
+                c.duration_ms = m.dns_ms
+                c.error_class = .Some(class)
+                c.error = .Some(raw_err.clone())
+                add_timing_details(mut c, m)
+                checks.push(attach_curl_evidence(move c, cmd_text.clone(), exit_opt, out.stdout.clone(), out.stderr.clone()))
+            }
+
+            if !dns_ok {
+                let reason = if dns_failed { "skipped: DNS resolution failed" } else { "skipped: DNS stage did not complete" };
+                let tcp_c = netx.model.finish_check("TCP", .Skip, true, "", "local", target.raw.clone(), timing, reason)
+                tcp_c.error_class = .Some("dependency_failed")
+                tcp_c.error = .Some(reason.clone())
+                checks.push(tcp_c)
+                if https {
+                    let tls_c = netx.model.finish_check("TLS", .Skip, true, "", "local", target.raw.clone(), timing, "skipped: DNS stage did not complete")
+                    tls_c.error_class = .Some("dependency_failed")
+                    tls_c.error = .Some("skipped: DNS stage did not complete")
+                    checks.push(tls_c)
+                }
+                let http_c = netx.model.finish_check("HTTP", .Skip, true, "", "local", target.raw.clone(), timing, "skipped: DNS stage did not complete")
+                http_c.error_class = .Some("dependency_failed")
+                http_c.error = .Some("skipped: DNS stage did not complete")
+                checks.push(http_c)
+                return checks
+            }
+
+            // TCP stage.
+            let tcp_ok = exit_zero
+                || m.connect_ms > 0
+                || m.appconnect_ms > 0
+                || m.starttransfer_ms > 0
+                || m.http_code > 0
+            if tcp_ok {
+                let tcp_delta = sat_sub(m.connect_ms, m.dns_ms)
+                let peer = if m.remote_ip.is_empty() { "" } else { "${m.remote_ip}:${m.remote_port}" }
+                let summary = if peer.is_empty() {
+                    "TCP connected · ${tcp_delta} ms"
+                } else {
+                    "${peer} · TCP connected · ${tcp_delta} ms"
+                }
+                let c = netx.model.finish_check("TCP", .Pass, true, "", "local", target.raw.clone(), timing, summary)
+                c.duration_ms = tcp_delta
+                checks.push(attach_curl_evidence(move c, cmd_text.clone(), exit_opt, out.stdout.clone(), out.stderr.clone()))
+            } else {
+                let class = if code_exit == 7 {
+                    if contains_ci(stderr_trim, "refused") {
+                        "tcp_refused"
+                    } else if contains_ci(stderr_trim, "timed out") || code_exit == 28 {
+                        "tcp_timeout"
+                    } else if contains_ci(stderr_trim, "proxy") {
+                        "proxy_connect_failed"
+                    } else {
+                        "tcp_connect_failed"
+                    }
+                } else if code_exit == 28 {
+                    "tcp_timeout"
+                } else {
+                    "tcp_connect_failed"
+                };
+                let summary = "TCP connection failed (${class})";
+                let c = netx.model.finish_check("TCP", .Fail, true, "", "local", target.raw.clone(), timing, summary)
+                c.duration_ms = sat_sub(m.connect_ms, m.dns_ms)
+                c.error_class = .Some(class)
+                c.error = .Some(raw_err.clone())
+                add_timing_details(mut c, m)
+                checks.push(attach_curl_evidence(move c, cmd_text.clone(), exit_opt, out.stdout.clone(), out.stderr.clone()))
+            }
+
+            if !tcp_ok {
+                if https {
+                    let tls_c = netx.model.finish_check("TLS", .Skip, true, "", "local", target.raw.clone(), timing, "skipped: TCP connection failed")
+                    tls_c.error_class = .Some("dependency_failed")
+                    tls_c.error = .Some("skipped: TCP connection failed")
+                    checks.push(tls_c)
+                }
+                let http_c = netx.model.finish_check("HTTP", .Skip, true, "", "local", target.raw.clone(), timing, "skipped: TCP connection failed")
+                http_c.error_class = .Some("dependency_failed")
+                http_c.error = .Some("skipped: TCP connection failed")
+                checks.push(http_c)
+                return checks
+            }
+
+            // TLS stage (HTTPS only).
+            let tls_ok = if https {
+                exit_zero || m.appconnect_ms > 0 || m.starttransfer_ms > 0 || m.http_code > 0
+            } else {
+                true
+            }
+            if https {
+                if tls_ok {
+                    let tls_delta = sat_sub(m.appconnect_ms, m.connect_ms)
+                    let c = netx.model.finish_check("TLS", .Pass, true, "", "local", target.raw.clone(), timing, "TLS handshake completed · ${tls_delta} ms")
+                    c.duration_ms = tls_delta
+                    checks.push(attach_curl_evidence(move c, cmd_text.clone(), exit_opt, out.stdout.clone(), out.stderr.clone()))
+                } else {
+                    let class = if code_exit == 60 {
+                        "tls_certificate_error"
+                    } else if code_exit == 28 {
+                        "tls_timeout"
+                    } else if code_exit == 35 || code_exit == 51 || code_exit == 58 || code_exit == 77 || code_exit == 83 || code_exit == 90 || code_exit == 91 {
+                        "tls_handshake_failed"
+                    } else {
+                        "tls_handshake_failed"
+                    };
+                    let summary = if class == "tls_certificate_error" {
+                        "TLS certificate verification failed"
+                    } else if class == "tls_timeout" {
+                        "TLS handshake timed out"
+                    } else {
+                        "TLS handshake failed"
+                    };
+                    let c = netx.model.finish_check("TLS", .Fail, true, "", "local", target.raw.clone(), timing, summary)
+                    c.duration_ms = sat_sub(m.appconnect_ms, m.connect_ms)
+                    c.error_class = .Some(class)
+                    c.error = .Some(raw_err.clone())
+                    add_timing_details(mut c, m)
+                    checks.push(attach_curl_evidence(move c, cmd_text.clone(), exit_opt, out.stdout.clone(), out.stderr.clone()))
+                }
+            }
+
+            if !tls_ok {
+                let http_c = netx.model.finish_check("HTTP", .Skip, true, "", "local", target.raw.clone(), timing, "skipped: TLS handshake failed")
+                http_c.error_class = .Some("dependency_failed")
+                http_c.error = .Some("skipped: TLS handshake failed")
+                checks.push(http_c)
+                return checks
+            }
+
+            // HTTP stage.
+            let phase_base = if https { m.appconnect_ms } else { m.connect_ms }
+            let http_delta = sat_sub(m.total_ms, phase_base)
+            if m.http_code >= 100 {
+                let code_status: netx.model.Status = if m.http_code >= 400 { .Fail } else { .Pass }
+                let summary = if m.http_code >= 400 {
+                    "HTTP ${m.http_code} (service responded) · ${m.total_ms} ms total"
+                } else {
+                    "HTTP ${m.http_code} · ${m.total_ms} ms total"
+                }
+                let c = netx.model.finish_check("HTTP", code_status, true, "", "local", target.raw.clone(), timing, summary)
+                c.duration_ms = http_delta
+                if m.http_code >= 400 {
+                    c.error_class = .Some("http_status")
+                    c.error = .Some("HTTP status ${m.http_code}")
+                }
+                add_timing_details(mut c, m)
+                checks.push(attach_curl_evidence(move c, cmd_text.clone(), exit_opt, out.stdout.clone(), out.stderr.clone()))
+            } else {
+                let class = if code_exit == 28 {
+                    "http_timeout"
+                } else if code_exit == 52 {
+                    "http_empty_reply"
+                } else if code_exit == 56 {
+                    "http_receive_error"
+                } else if code_exit == 18 {
+                    "http_partial_response"
+                } else if code_exit == 92 {
+                    "http_protocol_error"
+                } else {
+                    "http_failed"
+                };
+                let summary = if code_exit == 28 {
+                    "HTTP request timed out"
+                } else {
+                    "HTTP request failed (${class})"
+                };
+                let c = netx.model.finish_check("HTTP", .Fail, true, "", "local", target.raw.clone(), timing, summary)
+                c.duration_ms = http_delta
+                c.error_class = .Some(class)
+                c.error = .Some(raw_err.clone())
+                add_timing_details(mut c, m)
+                checks.push(attach_curl_evidence(move c, cmd_text.clone(), exit_opt, out.stdout.clone(), out.stderr.clone()))
+            }
+            checks
+        },
+    }
+}
+
+fn check_host_port(
+    target: Target,
+    platform: str,
+    timeouts: netx.util.Timeouts,
+    budget: netx.util.Budget,
+) -> Vec<netx.model.CheckResult> needs { netx.probe.Probe, std.sys.Clock } {
+    let checks: Vec<netx.model.CheckResult> = []
+    let target_text = "${target.host}:${target.port}"
+    let DnsOutcome { check: dns_check, addresses, usable: dns_ok } = check_dns(target.host, true, "local", target_text.clone(), budget, timeouts.step_ns)
+    checks.push(dns_check)
+
+    if dns_ok && addresses.len() > 0 {
+        let ip = addresses[0]
+        checks.push(local_route_check(platform, ip, budget, timeouts.step_ns))
+    } else if dns_ok {
+        // Usable DNS outcome always has at least one address.
+        checks.push(local_route_check(platform, target.host, budget, timeouts.step_ns))
+    } else {
+        let timing = netx.model.start_timing()
+        let c = netx.model.finish_check("Route", .Skip, false, "", "local", target_text.clone(), timing, "skipped: DNS resolution failed")
+        c.error_class = .Some("dependency_failed")
+        checks.push(c)
+    }
+
+    if !dns_ok {
+        let timing = netx.model.start_timing()
+        let c = netx.model.finish_check("TCP", .Skip, true, "", "local", target_text.clone(), timing, "skipped: DNS resolution failed")
+        c.error_class = .Some("dependency_failed")
+        c.error = .Some("skipped: DNS resolution failed")
+        checks.push(c)
+    } else {
+        checks.push(check_tcp(target.host, target.port, addresses, true, "local", budget, timeouts.step_ns))
+    }
+    checks
+}
+
+/// Runs one `netx check` report.
+pub fn run_check(target: Target, timeouts: netx.util.Timeouts) -> netx.model.Report needs { netx.probe.Probe, std.sys.Clock } {
+    let started_at = netx.model.now_timestamp()
+    let started_ns = std.sys.Clock.now()
+    let budget = netx.util.Budget.start(timeouts.overall_ns)
+    let platform = netx.probe.Probe.platform()
+    let checks: Vec<netx.model.CheckResult> = match target.kind {
+        .Domain => {
+            let dns = check_dns(target.host, true, "local", target.raw.clone(), budget, timeouts.step_ns)
+            [dns.check]
+        },
+        .HostPort => check_host_port(target, platform, timeouts, budget),
+        .Url => check_url(target, timeouts, budget),
+    }
+    let ended_at = netx.model.now_timestamp()
+    let duration_ms = netx.model.elapsed_ms(started_ns, std.sys.Clock.now())
+    let summary = netx.model.summarize(checks)
+    let exit_code = netx.model.exit_code_for(checks)
+    netx.model.Report {
+        command: "check",
+        target: target.raw.clone(),
+        started_at,
+        ended_at,
+        duration_ms,
+        summary,
+        checks,
+        exit_code,
+    }
+}

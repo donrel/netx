@@ -1,0 +1,669 @@
+/// `netx doctor`: local environment and dependency inspection.
+namespace netx.doctor
+
+fn push_unique(mut items: Vec<str>, value: str) {
+    for item in items {
+        if item == value {
+            return
+        }
+    }
+    items.push(value.clone())
+}
+
+fn os_check(platform: str, budget: netx.util.Budget, step_cap_ns: u64) -> netx.model.CheckResult needs { netx.probe.Probe, std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    if platform != "macos" && platform != "linux" {
+        let c = netx.model.finish_check("OS", .Skip, false, "Environment", "local", "local", timing, "unsupported platform '${platform}'")
+        c.error_class = .Some("os_unsupported")
+        return c
+    }
+    if budget.exhausted() {
+        let c = netx.model.finish_check("OS", .Unknown, false, "Environment", "local", "local", timing, "skipped: overall timeout budget exhausted")
+        c.error_class = .Some("timeout_budget_exhausted")
+        return c
+    }
+    let prog1 = if platform == "macos" { "sw_vers" } else { "uname" }
+    let args1: Vec<str> = if platform == "macos" { ["-productVersion"] } else { ["-sr"] }
+    let cmd1 = netx.util.command_line(prog1, args1)
+    let timeout1 = budget.timeout_for(step_cap_ns)
+    let res1: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command(prog1, args1, timeout1))? }
+    let version = ""
+    match res1 {
+        .Err(err) => {
+            let c = netx.model.finish_check("OS", .Unknown, false, "Environment", "local", "local", timing, "could not read OS version")
+            c.error_class = .Some("os_info_unavailable")
+            c.error = .Some(netx.util.io_error_text(err))
+            c.command = .Some(cmd1)
+            return c
+        },
+        .Ok(out) => {
+            if !netx.util.exited_zero(out.status) || out.stdout.trim().is_empty() {
+                let err_text = out.stderr.trim()
+                let c = netx.model.finish_check("OS", .Unknown, false, "Environment", "local", "local", timing, "could not read OS version")
+                c.error_class = .Some("os_info_unavailable")
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                let c2 = netx.util.attach_output_evidence(move c, cmd1, out)
+                return c2
+            }
+            version = out.stdout.trim().clone()
+        },
+    }
+    if budget.exhausted() {
+        let c = netx.model.finish_check("OS", .Unknown, false, "Environment", "local", "local", timing, "architecture lookup skipped: overall timeout budget exhausted")
+        c.error_class = .Some("timeout_budget_exhausted")
+        return c
+    }
+    let arch_args: Vec<str> = ["-m"]
+    let arch_cmd = netx.util.command_line("uname", arch_args)
+    let timeout2 = budget.timeout_for(step_cap_ns)
+    let res2: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command("uname", arch_args, timeout2))? }
+    match res2 {
+        .Err(err) => {
+            let c = netx.model.finish_check("OS", .Unknown, false, "Environment", "local", "local", timing, "OS version read but architecture lookup failed")
+            c.error_class = .Some("os_info_unavailable")
+            c.error = .Some(netx.util.io_error_text(err))
+            c.command = .Some(arch_cmd)
+            c
+        },
+        .Ok(out) => {
+            if !netx.util.exited_zero(out.status) || out.stdout.trim().is_empty() {
+                let err_text = out.stderr.trim()
+                let c = netx.model.finish_check("OS", .Unknown, false, "Environment", "local", "local", timing, "OS version read but architecture lookup failed")
+                c.error_class = .Some("os_info_unavailable")
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                netx.util.attach_output_evidence(move c, arch_cmd, out)
+            } else {
+                let arch = out.stdout.trim()
+                let summary = if platform == "macos" {
+                    "macOS ${version} / ${arch}"
+                } else {
+                    "${version} / ${arch}"
+                };
+                let c = netx.model.finish_check("OS", .Pass, false, "Environment", "local", "local", timing, summary)
+                c.command = .Some(arch_cmd)
+                c.details.push(netx.model.Detail { label: "version", value: version.clone() })
+                c.details.push(netx.model.Detail { label: "arch", value: arch.clone() })
+                c
+            }
+        },
+    }
+}
+
+fn parse_linux_interfaces(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let colon: u8 = ':'
+    let at: u8 = '@'
+    let space: u8 = 32
+    for line in text.lines() {
+        let first = 0u64
+        let found_first = false
+        for i in 0..line.len() {
+            if line.byte(i) == colon && !found_first {
+                found_first = true
+                first = i
+            }
+        }
+        if !found_first {
+            continue
+        }
+        let start = first + 1
+        let mut_start = start
+        while mut_start < line.len() && line.byte(mut_start) == space {
+            mut_start += 1
+        }
+        let end = line.len()
+        for i in mut_start..line.len() {
+            if line.byte(i) == colon || line.byte(i) == at {
+                end = i
+                break
+            }
+        }
+        if end > mut_start {
+            let name = line[mut_start..end].clone()
+            push_unique(mut names, name)
+        }
+    }
+    names
+}
+
+fn interfaces_check(platform: str, budget: netx.util.Budget, step_cap_ns: u64) -> netx.model.CheckResult needs { netx.probe.Probe, std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    if platform != "macos" && platform != "linux" {
+        let c = netx.model.finish_check("Interfaces", .Skip, false, "Environment", "local", "local", timing, "unsupported platform '${platform}'")
+        c.error_class = .Some("unsupported_platform")
+        return c
+    }
+    if budget.exhausted() {
+        let c = netx.model.finish_check("Interfaces", .Unknown, false, "Environment", "local", "local", timing, "skipped: overall timeout budget exhausted")
+        c.error_class = .Some("timeout_budget_exhausted")
+        return c
+    }
+    let program = if platform == "macos" { "ifconfig" } else { "ip" }
+    let args: Vec<str> = if platform == "macos" { ["-l"] } else { ["-o", "link", "show"] }
+    let cmd_text = netx.util.command_line(program, args)
+    let timeout_ns = budget.timeout_for(step_cap_ns)
+    let res: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command(program, args, timeout_ns))? }
+    match res {
+        .Err(err) => {
+            let c = netx.model.finish_check("Interfaces", .Unknown, false, "Environment", "local", "local", timing, "network interfaces unavailable")
+            c.error_class = .Some("interfaces_unavailable")
+            c.error = .Some(netx.util.io_error_text(err))
+            c.command = .Some(cmd_text)
+            c
+        },
+        .Ok(out) => {
+            if !netx.util.exited_zero(out.status) {
+                let err_text = out.stderr.trim()
+                let c = netx.model.finish_check("Interfaces", .Unknown, false, "Environment", "local", "local", timing, "network interfaces unavailable")
+                c.error_class = .Some("interfaces_unavailable")
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            } else {
+                let names: Vec<str> = if platform == "macos" {
+                    let list: Vec<str> = []
+                    for tok in out.stdout.split_whitespace() {
+                        push_unique(mut list, tok.clone())
+                    }
+                    list
+                } else {
+                    parse_linux_interfaces(out.stdout)
+                };
+                let summary = if names.len() == 0 {
+                    "none reported"
+                } else {
+                    std.text.join(names, ", ")
+                };
+                let c = netx.model.finish_check("Interfaces", .Pass, false, "Environment", "local", "local", timing, summary)
+                c.command = .Some(cmd_text)
+                c.exit_code = netx.util.exit_code_of(out.status)
+                if names.len() > 0 {
+                    c.details.push(netx.model.Detail { label: "count", value: "${names.len()}" })
+                }
+                c
+            }
+        },
+    }
+}
+
+/// Checks the local default route for `doctor` or `diagnose`.
+pub fn default_route_check(platform: str, budget: netx.util.Budget, step_cap_ns: u64) -> netx.model.CheckResult needs { netx.probe.Probe, std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    if platform != "macos" && platform != "linux" {
+        let c = netx.model.finish_check("Default route", .Skip, false, "Environment", "local", "local", timing, "unsupported platform '${platform}'")
+        c.error_class = .Some("unsupported_platform")
+        return c
+    }
+    if budget.exhausted() {
+        let c = netx.model.finish_check("Default route", .Unknown, false, "Environment", "local", "local", timing, "skipped: overall timeout budget exhausted")
+        c.error_class = .Some("timeout_budget_exhausted")
+        return c
+    }
+    let program = if platform == "macos" { "route" } else { "ip" }
+    let args: Vec<str> = if platform == "macos" { ["-n", "get", "default"] } else { ["route", "show", "default"] }
+    let cmd_text = netx.util.command_line(program, args)
+    let timeout_ns = budget.timeout_for(step_cap_ns)
+    let res: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command(program, args, timeout_ns))? }
+    match res {
+        .Err(err) => {
+            let c = netx.model.finish_check("Default route", .Unknown, false, "Environment", "local", "local", timing, "default route lookup failed")
+            c.error_class = .Some("route_unavailable")
+            c.error = .Some(netx.util.io_error_text(err))
+            c.command = .Some(cmd_text)
+            c
+        },
+        .Ok(out) => {
+            let ok_exit = netx.util.exited_zero(out.status)
+            let info = if platform == "macos" {
+                netx.check.parse_macos_route(out.stdout)
+            } else {
+                netx.check.parse_linux_route(out.stdout)
+            }
+            if ok_exit && !info.interface.is_empty() {
+                let summary = netx.check.route_summary(info)
+                let c = netx.model.finish_check("Default route", .Pass, false, "Environment", "local", "local", timing, summary)
+                c.command = .Some(cmd_text)
+                c.exit_code = netx.util.exit_code_of(out.status)
+                c.details.push(netx.model.Detail { label: "interface", value: info.interface })
+                if !info.gateway.is_empty() {
+                    c.details.push(netx.model.Detail { label: "gateway", value: info.gateway })
+                }
+                c
+            } else if ok_exit {
+                let c = netx.model.finish_check("Default route", .Unknown, false, "Environment", "local", "local", timing, "default route output could not be parsed")
+                c.error_class = .Some("route_parse_failed")
+                c.error = .Some("no interface found in route command output")
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            } else {
+                let err_text = out.stderr.trim()
+                let c = netx.model.finish_check("Default route", .Unknown, false, "Environment", "local", "local", timing, "default route unavailable")
+                c.error_class = .Some("route_unavailable")
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            }
+        },
+    }
+}
+
+fn parse_scutil_dns(text: str) -> Vec<str> {
+    let servers: Vec<str> = []
+    let colon: u8 = ':'
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("nameserver[") {
+            let found = false
+            let at = 0u64
+            for i in 0..t.len() {
+                if t.byte(i) == colon && !found {
+                    found = true
+                    at = i
+                }
+            }
+            if found && at + 1 < t.len() {
+                let value = t[at + 1..t.len()].trim().clone()
+                if !value.is_empty() {
+                    push_unique(mut servers, value)
+                }
+            }
+        }
+    }
+    servers
+}
+
+fn parse_resolv_conf(text: str) -> Vec<str> {
+    let servers: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("nameserver") && t.len() > 10 {
+            let rest = t[10..t.len()].trim()
+            for tok in rest.split_whitespace() {
+                push_unique(mut servers, tok.clone())
+                break
+            }
+        }
+    }
+    servers
+}
+
+/// Checks the local DNS server configuration for `doctor` or `diagnose`.
+pub fn dns_config_check(platform: str, budget: netx.util.Budget, step_cap_ns: u64) -> netx.model.CheckResult needs { netx.probe.Probe, std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    if platform == "macos" {
+        if budget.exhausted() {
+            let c = netx.model.finish_check("DNS", .Unknown, false, "Environment", "local", "local", timing, "skipped: overall timeout budget exhausted")
+            c.error_class = .Some("timeout_budget_exhausted")
+            return c
+        }
+        let args: Vec<str> = ["--dns"]
+        let cmd_text = netx.util.command_line("scutil", args)
+        let timeout_ns = budget.timeout_for(step_cap_ns)
+        let res: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command("scutil", args, timeout_ns))? }
+        match res {
+            .Err(err) => {
+                let c = netx.model.finish_check("DNS", .Unknown, false, "Environment", "local", "local", timing, "DNS configuration unavailable")
+                c.error_class = .Some("dns_config_unavailable")
+                c.error = .Some(netx.util.io_error_text(err))
+                c.command = .Some(cmd_text)
+                c
+            },
+            .Ok(out) => {
+                if !netx.util.exited_zero(out.status) {
+                    let err_text = out.stderr.trim()
+                    let c = netx.model.finish_check("DNS", .Unknown, false, "Environment", "local", "local", timing, "DNS configuration unavailable")
+                    c.error_class = .Some("dns_config_unavailable")
+                    c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                    return netx.util.attach_output_evidence(move c, cmd_text, out)
+                }
+                let servers = parse_scutil_dns(out.stdout)
+                let summary = if servers.len() == 0 {
+                    "no nameservers found"
+                } else {
+                    std.text.join(servers, ", ")
+                };
+                let c = netx.model.finish_check("DNS", .Pass, false, "Environment", "local", "local", timing, summary)
+                c.command = .Some(cmd_text)
+                c.exit_code = netx.util.exit_code_of(out.status)
+                for s in servers {
+                    c.details.push(netx.model.Detail { label: "nameserver", value: s.clone() })
+                }
+                c
+            },
+        }
+    } else if platform == "linux" {
+        if budget.exhausted() {
+            let c = netx.model.finish_check("DNS", .Unknown, false, "Environment", "local", "local", timing, "skipped: overall timeout budget exhausted")
+            c.error_class = .Some("timeout_budget_exhausted")
+            return c
+        }
+        let text = ""
+        let failed = false
+        let err_text = ""
+        try { text = netx.probe.Probe.read_file("/etc/resolv.conf")? } catch {
+            std.sys.IoError { kind, path } => {
+                failed = true
+                let msg = std.sys.IoKind.message(kind)
+                err_text = "cannot read ${path}: ${msg}"
+            },
+            std.Malformed { .. } => {
+                failed = true
+                err_text = "/etc/resolv.conf is not valid UTF-8"
+            },
+        }
+        if failed {
+            let c = netx.model.finish_check("DNS", .Unknown, false, "Environment", "local", "local", timing, "DNS configuration unavailable")
+            c.error_class = .Some("dns_config_unavailable")
+            c.error = .Some(err_text)
+            return c
+        }
+        let servers = parse_resolv_conf(text)
+        let summary = if servers.len() == 0 {
+            "no nameservers found"
+        } else {
+            std.text.join(servers, ", ")
+        };
+        let c = netx.model.finish_check("DNS", .Pass, false, "Environment", "local", "local", timing, summary)
+        for s in servers {
+            c.details.push(netx.model.Detail { label: "nameserver", value: s.clone() })
+        }
+        c
+    } else {
+        let c = netx.model.finish_check("DNS", .Skip, false, "Environment", "local", "local", timing, "unsupported platform '${platform}'")
+        c.error_class = .Some("unsupported_platform")
+        c
+    }
+}
+
+/// macOS system proxy flags from `scutil --proxy`; values are never kept.
+@derive(std.Eq)
+pub struct SystemProxy {
+    pub available: bool,
+    pub http: bool,
+    pub https: bool,
+    pub socks: bool,
+    pub pac: bool,
+    pub error: str,
+}
+
+fn empty_system_proxy(available: bool, error: str) -> SystemProxy {
+    SystemProxy { available, http: false, https: false, socks: false, pac: false, error: error.clone() }
+}
+
+fn after_colon(line: str) -> str {
+    let colon: u8 = ':'
+    let found = false
+    let at = 0u64
+    for i in 0..line.len() {
+        if line.byte(i) == colon && !found {
+            found = true
+            at = i
+        }
+    }
+    if !found || at + 1 >= line.len() {
+        return ""
+    }
+    line[at + 1..line.len()].trim().clone()
+}
+
+/// Parses `scutil --proxy` into enabled flags without exposing proxy hosts or credentials.
+pub fn parse_scutil_proxy(text: str) -> SystemProxy {
+    let http = false
+    let https = false
+    let socks = false
+    let pac = false
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("HTTPEnable") {
+            http = after_colon(t) == "1"
+        } else if t.starts_with("HTTPSEnable") {
+            https = after_colon(t) == "1"
+        } else if t.starts_with("SOCKSEnable") {
+            socks = after_colon(t) == "1"
+        } else if t.starts_with("ProxyAutoConfigEnable") {
+            pac = after_colon(t) == "1"
+        } else if t.starts_with("AutoDiscoveryEnable") && after_colon(t) == "1" {
+            pac = true
+        }
+    }
+    SystemProxy { available: true, http, https, socks, pac, error: "" }
+}
+
+fn read_system_proxy(platform: str, budget: netx.util.Budget, step_cap_ns: u64) -> SystemProxy needs { netx.probe.Probe, std.sys.Clock } {
+    if platform != "macos" {
+        return empty_system_proxy(true, "")
+    }
+    if budget.exhausted() {
+        return empty_system_proxy(false, "overall timeout budget exhausted before reading system proxy configuration")
+    }
+    let args: Vec<str> = ["--proxy"]
+    let timeout_ns = budget.timeout_for(step_cap_ns)
+    let res: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command("scutil", args, timeout_ns))? }
+    match res {
+        .Err(err) => empty_system_proxy(false, netx.util.io_error_text(err)),
+        .Ok(out) => {
+            if netx.util.exited_zero(out.status) {
+                parse_scutil_proxy(out.stdout)
+            } else {
+                let err_text = out.stderr.trim()
+                let msg = if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() }
+                empty_system_proxy(false, msg)
+            }
+        },
+    }
+}
+
+fn system_proxy_note(sys: SystemProxy, channel: str, enabled: bool) -> str {
+    if !enabled || !sys.available {
+        return ""
+    }
+    let parts: Vec<str> = []
+    if channel == "http" {
+        if sys.http {
+            parts.push("HTTP")
+        }
+        if sys.pac {
+            parts.push("PAC")
+        }
+    } else if channel == "https" {
+        if sys.https {
+            parts.push("HTTPS")
+        }
+        if sys.pac {
+            parts.push("PAC")
+        }
+    } else if sys.socks {
+        parts.push("SOCKS")
+    }
+    if parts.len() == 0 {
+        "enabled"
+    } else {
+        "${std.text.join(parts, " + ")} enabled"
+    }
+}
+
+fn proxy_check(
+    name: str,
+    env_vars: Vec<str>,
+    system_enabled: bool,
+    system_available: bool,
+    system_error: str,
+    system_note: str,
+) -> netx.model.CheckResult needs { std.sys.Clock, std.sys.Env } {
+    let timing = netx.model.start_timing()
+    let env_found: Vec<str> = []
+    for v in env_vars {
+        match std.sys.Env.var(v) {
+            .Some(value) => if !value.trim().is_empty() {
+                env_found.push(v.clone())
+            },
+            .None => (),
+        }
+    }
+    let env_set = env_found.len() > 0
+    let sources: Vec<str> = []
+    if env_set {
+        sources.push("env")
+    }
+    if system_enabled {
+        sources.push("system")
+    }
+    let summary = if sources.len() == 0 {
+        if !system_available {
+            "not set (system config unavailable)"
+        } else {
+            "not set"
+        }
+    } else {
+        let joined = std.text.join(sources, " + ")
+        "configured (${joined}, value hidden)"
+    }
+    if !system_available && !env_set {
+        let c = netx.model.finish_check(name, .Warn, false, "Environment", "local", "local", timing, summary)
+        c.error_class = .Some("system_proxy_unavailable")
+        c.error = .Some(system_error.clone())
+        return c
+    }
+    let c = netx.model.finish_check(name, .Pass, false, "Environment", "local", "local", timing, summary)
+    if env_set {
+        c.details.push(netx.model.Detail { label: "env", value: std.text.join(env_found, ", ") })
+    }
+    if system_enabled {
+        c.details.push(netx.model.Detail { label: "system", value: system_note.clone() })
+    }
+    if !system_available && !system_error.is_empty() {
+        c.details.push(netx.model.Detail { label: "system_error", value: system_error.clone() })
+    }
+    c
+}
+
+fn dependency_check(tool: str, required: bool, optional_note: str, budget: netx.util.Budget, step_cap_ns: u64) -> netx.model.CheckResult needs { netx.probe.Probe, std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    if budget.exhausted() {
+        let status: netx.model.Status = if required { .Unknown } else { .Skip };
+        let c = netx.model.finish_check(tool, status, required, "Dependencies", "local", tool, timing, "skipped: overall timeout budget exhausted")
+        c.error_class = .Some("timeout_budget_exhausted")
+        return c
+    }
+    let args: Vec<str> = [tool.clone()]
+    let cmd_text = netx.util.command_line("which", args)
+    let timeout_ns = budget.timeout_for(step_cap_ns)
+    let res: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command("which", args, timeout_ns))? }
+    match res {
+        .Err(err) => {
+            let timed_out = match err.kind { .TimedOut => true, _ => false }
+            if timed_out {
+                let status: netx.model.Status = if required { .Unknown } else { .Skip };
+                let c = netx.model.finish_check(tool, status, required, "Dependencies", "local", tool, timing, "dependency check timed out")
+                c.error_class = .Some("timeout")
+                c.error = .Some(netx.util.io_error_text(err))
+                c.command = .Some(cmd_text)
+                c
+            } else if required {
+                let c = netx.model.finish_check(tool, .Fail, true, "Dependencies", "local", tool, timing, "unknown (could not check)")
+                c.error_class = .Some("tool_check_failed")
+                c.error = .Some(netx.util.io_error_text(err))
+                c.command = .Some(cmd_text)
+                c
+            } else {
+                let c = netx.model.finish_check(tool, .Skip, false, "Dependencies", "local", tool, timing, "unknown (could not check)")
+                c.error_class = .Some("tool_check_failed")
+                c.error = .Some(netx.util.io_error_text(err))
+                c.command = .Some(cmd_text)
+                c
+            }
+        },
+        .Ok(out) => {
+            let found = netx.util.exited_zero(out.status) && !out.stdout.trim().is_empty()
+            if found {
+                let c = netx.model.finish_check(tool, .Pass, required, "Dependencies", "local", tool, timing, "found")
+                c.command = .Some(cmd_text)
+                c.exit_code = netx.util.exit_code_of(out.status)
+                c.details.push(netx.model.Detail { label: "path", value: out.stdout.trim().clone() })
+                c
+            } else if required {
+                let err_text = out.stderr.trim()
+                let c = netx.model.finish_check(tool, .Fail, true, "Dependencies", "local", tool, timing, "not found")
+                c.error_class = .Some("tool_missing")
+                c.error = .Some(if err_text.is_empty() { "required dependency not found: ${tool}" } else { err_text.clone() })
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            } else {
+                let summary = if optional_note.is_empty() { "not found (optional)" } else { "not found (${optional_note})" };
+                let c = netx.model.finish_check(tool, .Skip, false, "Dependencies", "local", tool, timing, summary)
+                c.error_class = .Some("tool_missing")
+                c.error = .Some("optional dependency not found: ${tool}")
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            }
+        },
+    }
+}
+
+/// Runs `netx doctor`.
+pub fn run_doctor(timeouts: netx.util.Timeouts) -> netx.model.Report needs { netx.probe.Probe, std.sys.Clock, std.sys.Env } {
+    let started_at = netx.model.now_timestamp()
+    let started_ns = std.sys.Clock.now()
+    let budget = netx.util.Budget.start(timeouts.overall_ns)
+    let platform = netx.probe.Probe.platform()
+    let step = timeouts.step_ns
+    let checks: Vec<netx.model.CheckResult> = []
+    checks.push(os_check(platform, budget, step))
+    checks.push(interfaces_check(platform, budget, step))
+    checks.push(default_route_check(platform, budget, step))
+    checks.push(dns_config_check(platform, budget, step))
+    let sys_proxy = read_system_proxy(platform, budget, step)
+    let http_system = sys_proxy.http || sys_proxy.pac
+    let https_system = sys_proxy.https || sys_proxy.pac
+    let socks_system = sys_proxy.socks
+    checks.push(proxy_check(
+        "HTTP proxy",
+        ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"],
+        http_system,
+        sys_proxy.available,
+        sys_proxy.error.clone(),
+        system_proxy_note(sys_proxy, "http", http_system),
+    ))
+    checks.push(proxy_check(
+        "HTTPS proxy",
+        ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"],
+        https_system,
+        sys_proxy.available,
+        sys_proxy.error.clone(),
+        system_proxy_note(sys_proxy, "https", https_system),
+    ))
+    checks.push(proxy_check(
+        "SOCKS proxy",
+        ["SOCKS_PROXY", "socks_proxy", "ALL_PROXY", "all_proxy"],
+        socks_system,
+        sys_proxy.available,
+        sys_proxy.error.clone(),
+        system_proxy_note(sys_proxy, "socks", socks_system),
+    ))
+    checks.push(dependency_check("ssh", true, "", budget, step))
+    checks.push(dependency_check("curl", true, "", budget, step))
+    checks.push(dependency_check("nc", false, "optional", budget, step))
+    checks.push(dependency_check("dig", false, "optional", budget, step))
+    checks.push(dependency_check("tailscale", false, "optional; integration planned", budget, step))
+
+    let missing: Vec<str> = []
+    for c in checks {
+        if c.group == "Dependencies" && c.required && c.status is .Fail {
+            missing.push(c.name.clone())
+        }
+    }
+    let summary = if missing.len() == 0 {
+        "environment collected · SSH / HTTP probes available"
+    } else {
+        let names = std.text.join(missing, ", ")
+        "environment incomplete · missing required tools: ${names}"
+    };
+    let ended_at = netx.model.now_timestamp()
+    let duration_ms = netx.model.elapsed_ms(started_ns, std.sys.Clock.now())
+    let exit_code = netx.model.exit_code_for(checks)
+    netx.model.Report {
+        command: "doctor",
+        target: "local environment",
+        started_at,
+        ended_at,
+        duration_ms,
+        summary,
+        checks,
+        exit_code,
+    }
+}

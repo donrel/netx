@@ -1,0 +1,182 @@
+namespace netx.config
+
+const GOOD_YAML: str = """
+# comment
+profiles:
+  rds-prod:
+    description: Production RDS through bastion
+    target:
+      host: 192.168.0.75
+      port: 3306
+      protocol: tcp
+    path:
+      bastion: prod-bastion
+    timeout: 5s
+"""
+
+fn config_error_of(text: str, name: str) -> str {
+    try {
+        let _ = load_profile(text, name, "test.yaml")?
+        "<no error>"
+    } catch {
+        e => e.message.clone(),
+    }
+}
+
+test "load_profile parses the documented profile" {
+    let p = load_profile(GOOD_YAML, "rds-prod", "/tmp/config.yaml")?
+    assert p.name == "rds-prod"
+    assert p.description == "Production RDS through bastion"
+    assert p.target_host == "192.168.0.75"
+    assert p.target_port == 3306
+    assert p.protocol == "tcp"
+    assert p.bastion == "prod-bastion"
+    assert p.timeout_ns == 5_000_000_000
+    assert p.source_path == "/tmp/config.yaml"
+}
+
+test "load_profile applies defaults for protocol, description and timeout" {
+    let yaml = """
+profiles:
+  min:
+    target:
+      host: db.internal
+      port: "5432"
+    path:
+      bastion: jump
+"""
+    let p = load_profile(yaml, "min", "min.yaml")?
+    assert p.description == ""
+    assert p.protocol == "tcp"
+    assert p.timeout_ns == 5_000_000_000
+    assert p.target_port == 5432
+}
+
+test "load_profile reports malformed YAML and missing fields" {
+    let bad_yaml = config_error_of("profiles:\n  x: [unclosed\n", "x")
+    assert bad_yaml.contains("invalid YAML")
+
+    let missing_profiles = config_error_of("other: 1\n", "x")
+    assert missing_profiles.contains("profiles")
+
+    let missing_profile = config_error_of(GOOD_YAML, "none")
+    assert missing_profile.contains("profile 'none' not found")
+
+    let missing_host = config_error_of("""
+profiles:
+  p:
+    target:
+      port: 3306
+    path:
+      bastion: b
+""", "p")
+    assert missing_host.contains("target.host is required")
+
+    let missing_port = config_error_of("""
+profiles:
+  p:
+    target:
+      host: h
+    path:
+      bastion: b
+""", "p")
+    assert missing_port.contains("target.port is required")
+
+    let missing_bastion = config_error_of("""
+profiles:
+  p:
+    target:
+      host: h
+      port: 3306
+    path: {}
+""", "p")
+    assert missing_bastion.contains("path.bastion is required")
+}
+
+test "load_profile validates port, protocol, timeout and unsafe strings" {
+    let bad_port = config_error_of("""
+profiles:
+  p:
+    target:
+      host: h
+      port: 70000
+    path:
+      bastion: b
+""", "p")
+    assert bad_port.contains("between 1 and 65535")
+
+    let zero_port = config_error_of("""
+profiles:
+  p:
+    target:
+      host: h
+      port: 0
+    path:
+      bastion: b
+""", "p")
+    assert zero_port.contains("between 1 and 65535")
+
+    let bad_proto = config_error_of("""
+profiles:
+  p:
+    target:
+      host: h
+      port: 1
+      protocol: udp
+    path:
+      bastion: b
+""", "p")
+    assert bad_proto.contains("protocol 'udp' is not supported")
+
+    let bad_timeout = config_error_of("""
+profiles:
+  p:
+    target:
+      host: h
+      port: 1
+    path:
+      bastion: b
+    timeout: soon
+""", "p")
+    assert bad_timeout.contains("timeout 'soon' is invalid")
+
+    let bad_host = config_error_of("""
+profiles:
+  p:
+    target:
+      host: "192.168.0.75; rm -rf /"
+      port: 1
+    path:
+      bastion: b
+""", "p")
+    assert bad_host.contains("unsupported characters")
+
+    let bad_bastion = config_error_of("""
+profiles:
+  p:
+    target:
+      host: h
+      port: 1
+    path:
+      bastion: "-oProxyCommand=bad"
+""", "p")
+    assert bad_bastion.contains("not a valid SSH Host alias")
+
+    let empty_name = config_error_of(GOOD_YAML, "")
+    assert empty_name.contains("must not be empty")
+}
+
+test "valid_target_host and valid_bastion constrain remote command inputs" {
+    assert valid_target_host("192.168.0.75")
+    assert valid_target_host("db-01.prod.internal")
+    assert valid_target_host("2001:db8::1")
+    assert !valid_target_host("")
+    assert !valid_target_host("host name")
+    assert !valid_target_host("host;echo")
+    assert !valid_target_host("host\n")
+    assert valid_bastion("prod-bastion")
+    assert valid_bastion("ops@jump-1")
+    assert !valid_bastion("-oProxyCommand")
+    assert !valid_bastion("bad alias")
+    assert !valid_bastion("")
+}

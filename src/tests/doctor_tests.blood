@@ -1,0 +1,351 @@
+namespace netx.doctor
+
+const T_DOCTOR_ROUTE: str = """
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.1.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC>
+"""
+
+const T_DOCTOR_DNS: str = """
+DNS configuration
+
+resolver #1
+  nameserver[0] : 192.168.1.1
+  nameserver[1] : 1.1.1.1
+
+resolver #2
+  nameserver[0] : 192.168.1.1
+  nameserver[1] : 8.8.8.8
+"""
+
+const T_LINUX_LINKS: str = """
+1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN
+2: eth0@if3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP
+"""
+
+fn t_script_mac_ok() needs { netx.probe.ProbeStub } {
+    netx.probe.ProbeStub.set_platform("macos")
+    netx.probe.ProbeStub.set_cmd("sw_vers", ["-productVersion"], "15.4\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("uname", ["-m"], "arm64\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("ifconfig", ["-l"], "lo0 en0\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("route", ["-n", "get", "default"], T_DOCTOR_ROUTE, "", 0)
+    netx.probe.ProbeStub.set_cmd("scutil", ["--dns"], T_DOCTOR_DNS, "", 0)
+    netx.probe.ProbeStub.set_cmd("scutil", ["--proxy"], "HTTPEnable : 0\nHTTPSEnable : 0\nSOCKSEnable : 0\nProxyAutoConfigEnable : 0\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("which", ["ssh"], "/usr/bin/ssh\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("which", ["curl"], "/usr/bin/curl\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("which", ["nc"], "/usr/bin/nc\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("which", ["dig"], "", "", 1)
+    netx.probe.ProbeStub.set_cmd("which", ["tailscale"], "", "", 1)
+}
+
+fn t_script_linux_ok() needs { netx.probe.ProbeStub } {
+    netx.probe.ProbeStub.set_platform("linux")
+    netx.probe.ProbeStub.set_cmd("uname", ["-sr"], "Linux 6.8.0\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("uname", ["-m"], "aarch64\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("ip", ["-o", "link", "show"], T_LINUX_LINKS, "", 0)
+    netx.probe.ProbeStub.set_cmd("ip", ["route", "show", "default"], "default via 10.0.0.1 dev eth0 proto dhcp\n", "", 0)
+    netx.probe.ProbeStub.set_file("/etc/resolv.conf", "nameserver 10.0.0.2\nnameserver 1.1.1.1\nnameserver 10.0.0.2\n")
+    netx.probe.ProbeStub.set_cmd("which", ["ssh"], "/usr/bin/ssh\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("which", ["curl"], "/usr/bin/curl\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("which", ["nc"], "", "", 1)
+    netx.probe.ProbeStub.set_cmd("which", ["dig"], "", "", 1)
+    netx.probe.ProbeStub.set_cmd("which", ["tailscale"], "", "", 1)
+}
+
+fn t_index(report: netx.model.Report, name: str) -> u64 {
+    for i in 0..report.checks.len() {
+        if report.checks[i].name == name {
+            return i
+        }
+    }
+    9999
+}
+
+test "doctor collects macOS environment and dependencies with optional tools skipped" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_mac_ok()
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        assert report.command == "doctor"
+        assert report.exit_code == 0
+        assert report.summary == "environment collected · SSH / HTTP probes available"
+        let os = report.checks[t_index(report, "OS")]
+        assert os.status is .Pass && os.summary == "macOS 15.4 / arm64" && !os.required
+        let ifs = report.checks[t_index(report, "Interfaces")]
+        assert ifs.status is .Pass && ifs.summary == "lo0, en0"
+        let route = report.checks[t_index(report, "Default route")]
+        assert route.status is .Pass && route.summary == "en0 → 192.168.1.1"
+        let dns = report.checks[t_index(report, "DNS")]
+        assert dns.status is .Pass && dns.summary == "192.168.1.1, 1.1.1.1, 8.8.8.8"
+        let http = report.checks[t_index(report, "HTTP proxy")]
+        assert http.status is .Pass && http.summary == "not set"
+        let https = report.checks[t_index(report, "HTTPS proxy")]
+        assert https.status is .Pass && https.summary == "not set"
+        let socks = report.checks[t_index(report, "SOCKS proxy")]
+        assert socks.status is .Pass && socks.summary == "not set"
+        let ssh = report.checks[t_index(report, "ssh")]
+        assert ssh.status is .Pass && ssh.required && ssh.summary == "found"
+        assert (ssh.details[0].value).contains("/usr/bin/ssh")
+        let curl = report.checks[t_index(report, "curl")]
+        assert curl.status is .Pass && curl.required
+        let dig = report.checks[t_index(report, "dig")]
+        assert dig.status is .Skip && !dig.required && dig.summary == "not found (optional)"
+        let tailscale = report.checks[t_index(report, "tailscale")]
+        assert tailscale.status is .Skip && !tailscale.required
+        assert tailscale.summary.contains("integration planned")
+    }
+}
+
+test "doctor reports missing required tools as failure but ignores optional ones" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_mac_ok()
+        netx.probe.ProbeStub.set_cmd("which", ["ssh"], "", "which: no ssh", 1)
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        assert report.exit_code == 1
+        assert report.summary.contains("missing required tools: ssh")
+        let ssh = report.checks[t_index(report, "ssh")]
+        assert ssh.status is .Fail && ssh.required
+        assert ssh.error_class is .Some("tool_missing")
+        assert ssh.exit_code is .Some(1)
+        assert ssh.summary == "not found"
+        let curl = report.checks[t_index(report, "curl")]
+        assert curl.status is .Pass
+        let tailscale = report.checks[t_index(report, "tailscale")]
+        assert tailscale.status is .Skip && !tailscale.required
+    }
+}
+
+test "doctor reads Linux environment from uname, ip and resolv.conf" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_linux_ok()
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        assert report.exit_code == 0
+        assert report.summary.contains("SSH / HTTP probes available")
+        assert report.checks[t_index(report, "OS")].summary == "Linux 6.8.0 / aarch64"
+        assert report.checks[t_index(report, "Interfaces")].summary == "lo, eth0"
+        assert report.checks[t_index(report, "Default route")].summary == "eth0 → 10.0.0.1"
+        assert report.checks[t_index(report, "DNS")].summary == "10.0.0.2, 1.1.1.1"
+    }
+}
+
+test "doctor proxy rows hide values in text and JSON" {
+    provide { std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HTTP_PROXY", "http://user:secret@proxy.example:8080")
+        let configured = proxy_check("HTTP proxy", ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"], false, true, "", "")
+        assert configured.status is .Pass
+        assert configured.summary == "configured (env, value hidden)"
+        assert !std.json.encode(configured).contains("secret")
+        assert !netx.format.render_with_color(netx.model.Report {
+            command: "doctor",
+            target: "local environment",
+            started_at: "t0",
+            ended_at: "t1",
+            duration_ms: 1,
+            summary: "s",
+            checks: [configured],
+            exit_code: 0,
+        }, false).contains("secret")
+        std.sys.Env.Test.unset("HTTP_PROXY")
+        let unset = proxy_check("HTTP proxy", ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"], false, true, "", "")
+        assert unset.summary == "not set"
+    }
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_mac_ok()
+        std.sys.Env.Test.set("HTTPS_PROXY", "http://secret-value@proxy")
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        let https = report.checks[t_index(report, "HTTPS proxy")]
+        assert https.summary == "configured (env, value hidden)"
+        assert !std.json.encode(report).contains("secret-value")
+        assert !netx.format.render_with_color(report, false).contains("secret-value")
+    }
+}
+
+test "doctor detects macOS system proxy flags without printing hosts" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_mac_ok()
+        netx.probe.ProbeStub.set_cmd(
+            "scutil",
+            ["--proxy"],
+            "HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 7890\nHTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7890\nSOCKSEnable : 1\nSOCKSProxy : 127.0.0.1\nSOCKSAssumePort : 0\nProxyAutoConfigEnable : 0\n",
+            "",
+            0,
+        )
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        assert report.exit_code == 0
+        let http = report.checks[t_index(report, "HTTP proxy")]
+        assert http.status is .Pass
+        assert http.summary == "configured (system, value hidden)"
+        let https = report.checks[t_index(report, "HTTPS proxy")]
+        assert https.status is .Pass
+        assert https.summary == "configured (system, value hidden)"
+        let socks = report.checks[t_index(report, "SOCKS proxy")]
+        assert socks.status is .Pass
+        assert socks.summary == "configured (system, value hidden)"
+        let system_detail = ""
+        for d in http.details {
+            if d.label == "system" {
+                system_detail = d.value.clone()
+            }
+        }
+        assert system_detail == "HTTP enabled"
+        let json = std.json.encode(report)
+        let text = netx.format.render_with_color(report, false)
+        assert !json.contains("127.0.0.1")
+        assert !json.contains("7890")
+        assert !text.contains("127.0.0.1")
+        assert !text.contains("7890")
+    }
+}
+
+test "doctor combines env and system proxy sources and recognizes ALL_PROXY and lowercase vars" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_mac_ok()
+        netx.probe.ProbeStub.set_cmd("scutil", ["--proxy"], "HTTPEnable : 1\nHTTPSEnable : 0\nSOCKSEnable : 0\nProxyAutoConfigEnable : 0\n", "", 0)
+        std.sys.Env.Test.set("HTTP_PROXY", "http://secret@proxy")
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        let http = report.checks[t_index(report, "HTTP proxy")]
+        assert http.summary == "configured (env + system, value hidden)"
+        assert report.checks[t_index(report, "HTTPS proxy")].summary == "not set"
+        assert report.checks[t_index(report, "SOCKS proxy")].summary == "not set"
+        assert !std.json.encode(report).contains("secret@proxy")
+    }
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_mac_ok()
+        std.sys.Env.Test.set("http_proxy", "http://proxy.example:1")
+        std.sys.Env.Test.set("ALL_PROXY", "socks5://proxy.example:2")
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        let http = report.checks[t_index(report, "HTTP proxy")]
+        let https = report.checks[t_index(report, "HTTPS proxy")]
+        let socks = report.checks[t_index(report, "SOCKS proxy")]
+        assert http.summary == "configured (env, value hidden)"
+        assert https.summary == "configured (env, value hidden)"
+        assert socks.summary == "configured (env, value hidden)"
+        let env_names = ""
+        for d in http.details {
+            if d.label == "env" {
+                env_names = d.value.clone()
+            }
+        }
+        assert env_names.contains("http_proxy")
+        assert env_names.contains("ALL_PROXY")
+        let json = std.json.encode(report)
+        assert !json.contains("proxy.example")
+    }
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_mac_ok()
+        std.sys.Env.Test.set("HTTP_PROXY", "")
+        std.sys.Env.Test.set("HTTPS_PROXY", "   ")
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        assert report.checks[t_index(report, "HTTP proxy")].summary == "not set"
+        assert report.checks[t_index(report, "HTTPS proxy")].summary == "not set"
+        assert report.checks[t_index(report, "SOCKS proxy")].summary == "not set"
+    }
+}
+
+test "doctor maps PAC to HTTP/HTTPS and reports unreadable system proxy config as warning" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_mac_ok()
+        netx.probe.ProbeStub.set_cmd("scutil", ["--proxy"], "HTTPEnable : 0\nHTTPSEnable : 0\nSOCKSEnable : 0\nProxyAutoConfigEnable : 1\n", "", 0)
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        assert report.checks[t_index(report, "HTTP proxy")].summary == "configured (system, value hidden)"
+        assert report.checks[t_index(report, "HTTPS proxy")].summary == "configured (system, value hidden)"
+        assert report.checks[t_index(report, "SOCKS proxy")].summary == "not set"
+        let http = report.checks[t_index(report, "HTTP proxy")]
+        let note = ""
+        for d in http.details {
+            if d.label == "system" {
+                note = d.value.clone()
+            }
+        }
+        assert note == "PAC enabled"
+    }
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_mac_ok()
+        netx.probe.ProbeStub.set_cmd("scutil", ["--proxy"], "", "scutil: proxy failed", 1)
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        assert report.exit_code == 0
+        let http = report.checks[t_index(report, "HTTP proxy")]
+        assert http.status is .Warn && !http.required
+        assert http.error_class is .Some("system_proxy_unavailable")
+        assert (http.error ?? "").contains("scutil: proxy failed")
+        assert http.summary == "not set (system config unavailable)"
+        assert report.checks[t_index(report, "ssh")].status is .Pass
+    }
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_mac_ok()
+        netx.probe.ProbeStub.set_cmd("scutil", ["--proxy"], "", "scutil: proxy failed", 1)
+        std.sys.Env.Test.set("HTTP_PROXY", "http://proxy")
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        let http = report.checks[t_index(report, "HTTP proxy")]
+        assert http.status is .Pass
+        assert http.summary == "configured (env, value hidden)"
+        let has_error = false
+        for d in http.details {
+            if d.label == "system_error" && d.value.contains("scutil: proxy failed") {
+                has_error = true
+            }
+        }
+        assert has_error
+    }
+}
+
+test "doctor keeps reporting when environment commands fail" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_mac_ok()
+        netx.probe.ProbeStub.set_cmd("sw_vers", ["-productVersion"], "", "sw_vers: failed", 1)
+        netx.probe.ProbeStub.set_cmd("route", ["-n", "get", "default"], "", "route: no default", 1)
+        netx.probe.ProbeStub.set_cmd("scutil", ["--dns"], "", "scutil: failed", 1)
+        let report = run_doctor(netx.util.Timeouts.from_step(5_000_000_000, 4))
+        assert report.exit_code == 0
+        assert report.summary.contains("SSH / HTTP probes available")
+        let os = report.checks[t_index(report, "OS")]
+        assert os.status is .Unknown && !os.required
+        assert os.error_class is .Some("os_info_unavailable")
+        assert (os.error ?? "").contains("sw_vers: failed")
+        assert (os.command ?? "") == "sw_vers -productVersion"
+        assert os.exit_code is .Some(1)
+        assert os.stderr is .Some("sw_vers: failed")
+        assert os.stdout is .None
+        let route = report.checks[t_index(report, "Default route")]
+        assert route.status is .Unknown && !route.required
+        assert (route.error ?? "").contains("route: no default")
+        let dns = report.checks[t_index(report, "DNS")]
+        assert dns.status is .Unknown
+        assert (dns.error ?? "").contains("scutil: failed")
+        assert report.checks[t_index(report, "ssh")].status is .Pass
+        assert report.checks[t_index(report, "Interfaces")].status is .Pass
+    }
+}
+
+test "doctor command timeouts are applied and raw timeout error is preserved" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        netx.probe.ProbeStub.set_platform("macos")
+        netx.probe.ProbeStub.set_cmd_hang("sw_vers", ["-productVersion"])
+        let budget = netx.util.Budget.start(800_000_000)
+        let c = os_check("macos", budget, 200_000_000)
+        assert c.status is .Unknown && !c.required
+        assert c.error_class is .Some("os_info_unavailable")
+        assert (c.error ?? "").contains("timed out")
+        assert (c.command ?? "") == "sw_vers -productVersion"
+        assert c.exit_code is .None
+        assert c.stdout is .None && c.stderr is .None
+        assert c.duration_ms == 200
+        assert netx.probe.ProbeStub.last_cmd_timeout_ns() == 200_000_000
+    }
+}
+
+test "doctor parsers extract unique DNS servers, interfaces and resolv.conf entries" {
+    let servers = parse_scutil_dns(T_DOCTOR_DNS)
+    assert servers.len() == 3
+    assert servers[0] == "192.168.1.1"
+    assert servers[1] == "1.1.1.1"
+    assert servers[2] == "8.8.8.8"
+
+    let resolv = parse_resolv_conf("# comment\nnameserver 10.0.0.2\nnameserver 1.1.1.1\nnameserver 10.0.0.2\nsearch local\n")
+    assert resolv.len() == 2 && resolv[0] == "10.0.0.2" && resolv[1] == "1.1.1.1"
+
+    let names = parse_linux_interfaces(T_LINUX_LINKS)
+    assert names.len() == 2 && names[0] == "lo" && names[1] == "eth0"
+}

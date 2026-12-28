@@ -1,0 +1,665 @@
+/// Probe service: all host interactions go through this seam so tests can use Probe.Stub.
+namespace netx.probe
+
+/// Terminal size in character cells (0 rows/cols mean unknown).
+@derive(Copy, Eq)
+pub struct TerminalSize {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+/// Result of a bounded DNS lookup; errors are carried as data for uniform check output.
+@derive(std.Eq)
+pub struct DnsResult {
+    pub ok: bool,
+    pub addresses: Vec<str>,
+    pub error_class: str,
+    pub error: str,
+}
+
+/// Host operations used by doctor, check and diagnose.
+pub service Probe {
+    /// Target platform tag: `macos`, `linux`, `windows` or `wasm`.
+    fn platform() -> str
+    /// Reads a UTF-8 text file.
+    fn read_file(path: str) -> str fails { std.sys.IoError, std.Malformed }
+    /// Runs a command to completion (or its configured timeout).
+    fn run(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError }
+    /// Resolves a host name, bounded by `timeout_ns` (0 = no timeout).
+    fn dns_resolve(host: str, timeout_ns: u64) -> DnsResult
+    /// Opens and closes a TCP connection, bounded by `timeout_ns` (0 = no timeout).
+    fn tcp_connect(addr: std.sys.SocketAddr, timeout_ns: u64) fails { std.sys.IoError }
+    /// Current terminal size for the interactive watch dashboard.
+    fn terminal_size() -> TerminalSize
+}
+
+/// Scripting surface paired with Probe.Stub.
+pub service ProbeStub {
+    fn set_platform(name: str)
+    fn set_file(path: str, text: str)
+    fn set_dns(host: str, addrs: Vec<str>)
+    fn set_dns_error(host: str, err: std.sys.DnsError)
+    fn set_dns_delay_ns(ns: u64)
+    fn set_dns_hang(on: bool)
+    fn set_tcp_error(addr: str, err: std.sys.IoError)
+    fn set_tcp_delay_ns(ns: u64)
+    /// Exact program + args reply with an exit code.
+    fn set_cmd(program: str, args: Vec<str>, stdout: str, stderr: str, exit_code: u8)
+    /// Program-only wildcard reply with an exit code.
+    fn set_cmd_any(program: str, stdout: str, stderr: str, exit_code: u8)
+    /// Exact program + args spawn error.
+    fn set_cmd_error(program: str, args: Vec<str>, kind: std.sys.IoKind, path: str)
+    /// Program-only wildcard spawn error.
+    fn set_cmd_error_any(program: str, kind: std.sys.IoKind, path: str)
+    /// Exact program + args that hangs until its Command timeout.
+    fn set_cmd_hang(program: str, args: Vec<str>)
+    /// Program-only wildcard command that hangs until its Command timeout.
+    fn set_cmd_hang_any(program: str)
+    /// Overrides the simulated terminal size returned by Probe.terminal_size.
+    fn set_terminal_size(rows: u16, cols: u16)
+    fn last_cmd_timeout_ns() -> u64
+    fn last_tcp_timeout_ns() -> u64
+    fn cmd_count() -> u64
+    fn last_args() -> Vec<str>
+}
+
+fn probe_dns_class(err: std.sys.DnsError) -> str {
+    match err {
+        .InvalidHost { .. } => "dns_invalid_host",
+        .NotFound { .. } => "dns_not_found",
+        .TemporaryFailure { .. } => "dns_temporary_failure",
+        .ServerFailure { .. } => "dns_server_failure",
+        .OutOfMemory { .. } => "dns_out_of_memory",
+        .Platform { .. } => "dns_platform_error",
+    }
+}
+
+fn probe_dns_text(err: std.sys.DnsError) -> str {
+    match err {
+        .InvalidHost { host } => "invalid host: ${host}",
+        .NotFound { host } => "host not found: ${host}",
+        .TemporaryFailure { host } => "temporary DNS failure: ${host}",
+        .ServerFailure { host } => "DNS server failure: ${host}",
+        .OutOfMemory { host } => "DNS resolver out of memory: ${host}",
+        .Platform { host, code } => "DNS platform error for ${host}: code ${code}",
+    }
+}
+
+fn probe_io_text(err: std.sys.IoError) -> str {
+    let msg = std.sys.IoKind.message(err.kind)
+    if err.path.is_empty() {
+        msg
+    } else {
+        "${msg} (${err.path})"
+    }
+}
+
+fn dns_lookup_direct(host: str) -> DnsResult needs { std.sys.Dns } {
+    let res: Result<Vec<str>, std.sys.DnsError> = try { std.sys.Dns.resolve(host)? }
+    match res {
+        .Ok(addrs) => {
+            if addrs.len() == 0 {
+                DnsResult {
+                    ok: false,
+                    addresses: [],
+                    error_class: "dns_empty_answer",
+                    error: "resolver returned an empty address list",
+                }
+            } else {
+                DnsResult { ok: true, addresses: addrs, error_class: "", error: "" }
+            }
+        },
+        .Err(e) => DnsResult {
+            ok: false,
+            addresses: [],
+            error_class: probe_dns_class(e),
+            error: probe_dns_text(e),
+        },
+    }
+}
+
+fn parse_dns_child(out: std.sys.Output) -> DnsResult {
+    let exited_zero = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if exited_zero {
+        let addrs: Vec<str> = []
+        for line in out.stdout.lines() {
+            let t = line.trim()
+            if !t.is_empty() {
+                addrs.push(t.clone())
+            }
+        }
+        if addrs.len() == 0 {
+            DnsResult {
+                ok: false,
+                addresses: [],
+                error_class: "dns_empty_answer",
+                error: "resolver returned an empty address list",
+            }
+        } else {
+            DnsResult { ok: true, addresses: addrs, error_class: "", error: "" }
+        }
+    } else {
+        let line = out.stderr.trim()
+        if line.starts_with("netx_dns_error|") {
+            let parts = std.text.splitn(line, "|", 3)
+            if parts.len() >= 3 {
+                return DnsResult {
+                    ok: false,
+                    addresses: [],
+                    error_class: parts[1].clone(),
+                    error: parts[2].clone(),
+                }
+            }
+        }
+        let err_text = if line.is_empty() {
+            "DNS resolver exited with ${std.text.show(out.status)}".clone()
+        } else {
+            line.clone()
+        };
+        DnsResult {
+            ok: false,
+            addresses: [],
+            error_class: "dns_error",
+            error: err_text,
+        }
+    }
+}
+
+fn dns_lookup_bounded(host: str, timeout_ns: u64) -> DnsResult needs { std.sys.Process, std.sys.Dns } {
+    let self_res: Result<str, std.sys.IoError> = try { std.sys.Process.self_path()? }
+    let path = match self_res {
+        .Ok(p) => p,
+        .Err(_) => return dns_lookup_direct(host),
+    }
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "__netx_dns")
+    std.sys.arg(mut cmd, host)
+    if timeout_ns > 0 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    match run_res {
+        .Ok(out) => parse_dns_child(out),
+        .Err(err) => match err.kind {
+            .TimedOut => DnsResult {
+                ok: false,
+                addresses: [],
+                error_class: "dns_timeout",
+                error: "DNS lookup timed out after ${timeout_ns / 1_000_000} ms",
+            },
+            .NotFound => dns_lookup_direct(host),
+            _ => DnsResult {
+                ok: false,
+                addresses: [],
+                error_class: "dns_command_failed",
+                error: probe_io_text(err),
+            },
+        },
+    }
+}
+
+/// Real host implementation backed by std.sys services.
+pub layer Probe.Live: Probe needs { std.sys.Process, std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Tty } {
+    fn platform() -> str {
+        match std.os.target() {
+            .MacOs => "macos",
+            .Linux => "linux",
+            .Windows => "windows",
+            .Wasm => "wasm",
+        }
+    }
+
+    fn read_file(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        std.sys.Fs.read_text(path)?
+    }
+
+    fn run(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Process.run_status(cmd)?
+    }
+
+    fn dns_resolve(host: str, timeout_ns: u64) -> DnsResult {
+        dns_lookup_bounded(host, timeout_ns)
+    }
+
+    fn terminal_size() -> TerminalSize {
+        let fd = std.os.from_raw(1)
+        let res: Result<std.sys.Winsize, std.sys.IoError> = try { std.sys.Tty.winsize(fd)? }
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Ok(ws) => if ws.rows > 0 && ws.cols > 0 {
+                TerminalSize { rows: ws.rows, cols: ws.cols }
+            } else {
+                TerminalSize { rows: 24, cols: 80 }
+            },
+            .Err(_) => TerminalSize { rows: 24, cols: 80 },
+        }
+    }
+
+    fn tcp_connect(addr: std.sys.SocketAddr, timeout_ns: u64) fails { std.sys.IoError } {
+        let timeout: Option<std.os.Timespec> = if timeout_ns > 0 {
+            let secs = timeout_ns / 1_000_000_000
+            let nsec = timeout_ns % 1_000_000_000
+            .Some(std.os.Timespec { sec: secs.to_i64(), nsec: nsec.to_i64() })
+        } else {
+            .None
+        }
+        let fd = std.sys.Net.connect(addr, timeout)?
+        std.sys.Net.close_quiet(move fd)
+        ()
+    }
+}
+
+priv struct StubCmdReply {
+    priv program: str,
+    priv args: Vec<str>,
+    priv any_args: bool,
+    priv output: std.sys.Output,
+    priv hang: bool,
+}
+
+priv struct StubCmdError {
+    priv program: str,
+    priv args: Vec<str>,
+    priv any_args: bool,
+    priv error: std.sys.IoError,
+}
+
+priv struct StubState {
+    priv platform: str = "macos",
+    priv files: Map<str, str> = Map.new<str, str>(),
+    priv dns: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+    priv dns_errors: Map<str, std.sys.DnsError> = Map.new<str, std.sys.DnsError>(),
+    priv dns_delay_ns: u64 = 0,
+    priv dns_hang: bool = false,
+    priv tcp_errors: Map<str, std.sys.IoError> = Map.new<str, std.sys.IoError>(),
+    priv tcp_delay_ns: u64 = 0,
+    priv replies: Vec<StubCmdReply> = [],
+    priv cmd_errors: Vec<StubCmdError> = [],
+    priv last_timeout_ns: u64 = 0,
+    priv last_tcp_timeout_ns: u64 = 0,
+    priv cmd_count: u64 = 0,
+    priv last_args: Vec<str> = [],
+    priv terminal_rows: u16 = 24,
+    priv terminal_cols: u16 = 80,
+}
+
+priv enum StubOutcome {
+    Output { output: std.sys.Output },
+    Error { error: std.sys.IoError },
+    Hang,
+    Missing,
+}
+
+priv fn args_match(want: Vec<str>, got: Vec<str>) -> bool {
+    if want.len() != got.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if want[i] != got[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn reply_matches(r: StubCmdReply, cmd: std.sys.Command) -> bool {
+    if r.program != cmd.program {
+        return false
+    }
+    if r.any_args {
+        return true
+    }
+    args_match(r.args, cmd.args)
+}
+
+priv fn cmd_error_matches(e: StubCmdError, cmd: std.sys.Command) -> bool {
+    if e.program != cmd.program {
+        return false
+    }
+    if e.any_args {
+        return true
+    }
+    args_match(e.args, cmd.args)
+}
+
+/// Deterministic in-memory Probe layer plus scripting surface for tests.
+priv fn new_stub_state() -> StubState {
+    StubState {}
+}
+
+/// Deterministic in-memory Probe layer plus scripting surface for tests.
+pub layer Probe.Stub: Probe, ProbeStub needs { std.sys.Clock.TestControl } {
+    let state: std.sync.Shared<std.sync.Mutex<StubState>> =
+        std.sync.Shared.new_mutex<StubState>(new_stub_state())
+
+    fn set_platform(name: str) {
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.platform = name.clone()
+        })
+    }
+
+    fn set_file(path: str, text: str) {
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.files.insert(path.clone(), text.clone())
+        })
+    }
+
+    fn set_dns(host: str, addrs: Vec<str>) {
+        let copy: Vec<str> = []
+        for a in addrs {
+            copy.push(a.clone())
+        }
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            let _ = st.dns_errors.remove(host.clone())
+            st.dns.insert(host.clone(), copy.clone())
+        })
+    }
+
+    fn set_dns_error(host: str, err: std.sys.DnsError) {
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            let _ = st.dns.remove(host.clone())
+            st.dns_errors.insert(host.clone(), err.clone())
+        })
+    }
+
+    fn set_dns_delay_ns(ns: u64) {
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.dns_delay_ns = ns
+        })
+    }
+
+    fn set_dns_hang(on: bool) {
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.dns_hang = on
+        })
+    }
+
+    fn set_tcp_error(addr: str, err: std.sys.IoError) {
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.tcp_errors.insert(addr.clone(), err.clone())
+        })
+    }
+
+    fn set_tcp_delay_ns(ns: u64) {
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.tcp_delay_ns = ns
+        })
+    }
+
+    fn set_cmd(program: str, args: Vec<str>, stdout: str, stderr: str, exit_code: u8) {
+        let args_copy: Vec<str> = []
+        for a in args {
+            args_copy.push(a.clone())
+        }
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.replies.push(StubCmdReply {
+                program: program.clone(),
+                args: args_copy.clone(),
+                any_args: false,
+                output: std.sys.Output {
+                    status: std.sys.Exit.Code { code: exit_code },
+                    stdout: stdout.clone(),
+                    stderr: stderr.clone(),
+                },
+                hang: false,
+            })
+        })
+    }
+
+    fn set_cmd_any(program: str, stdout: str, stderr: str, exit_code: u8) {
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.replies.push(StubCmdReply {
+                program: program.clone(),
+                args: [],
+                any_args: true,
+                output: std.sys.Output {
+                    status: std.sys.Exit.Code { code: exit_code },
+                    stdout: stdout.clone(),
+                    stderr: stderr.clone(),
+                },
+                hang: false,
+            })
+        })
+    }
+
+    fn set_cmd_error(program: str, args: Vec<str>, kind: std.sys.IoKind, path: str) {
+        let args_copy: Vec<str> = []
+        for a in args {
+            args_copy.push(a.clone())
+        }
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.cmd_errors.push(StubCmdError {
+                program: program.clone(),
+                args: args_copy.clone(),
+                any_args: false,
+                error: std.sys.IoError { kind: kind, path: path.clone() },
+            })
+        })
+    }
+
+    fn set_cmd_error_any(program: str, kind: std.sys.IoKind, path: str) {
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.cmd_errors.push(StubCmdError {
+                program: program.clone(),
+                args: [],
+                any_args: true,
+                error: std.sys.IoError { kind: kind, path: path.clone() },
+            })
+        })
+    }
+
+    fn set_cmd_hang(program: str, args: Vec<str>) {
+        let args_copy: Vec<str> = []
+        for a in args {
+            args_copy.push(a.clone())
+        }
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.replies.push(StubCmdReply {
+                program: program.clone(),
+                args: args_copy.clone(),
+                any_args: false,
+                output: std.sys.Output {
+                    status: std.sys.Exit.Code { code: 0u8 },
+                    stdout: "",
+                    stderr: "",
+                },
+                hang: true,
+            })
+        })
+    }
+
+    fn set_cmd_hang_any(program: str) {
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.replies.push(StubCmdReply {
+                program: program.clone(),
+                args: [],
+                any_args: true,
+                output: std.sys.Output {
+                    status: std.sys.Exit.Code { code: 0u8 },
+                    stdout: "",
+                    stderr: "",
+                },
+                hang: true,
+            })
+        })
+    }
+
+    fn set_terminal_size(rows: u16, cols: u16) {
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.terminal_rows = rows
+            st.terminal_cols = cols
+        })
+    }
+
+    fn last_cmd_timeout_ns() -> u64 {
+        std.sync.Shared.with_mutex<StubState, u64>(state, |mut st: StubState| -> u64 {
+            st.last_timeout_ns
+        })
+    }
+
+    fn last_tcp_timeout_ns() -> u64 {
+        std.sync.Shared.with_mutex<StubState, u64>(state, |mut st: StubState| -> u64 {
+            st.last_tcp_timeout_ns
+        })
+    }
+
+    fn cmd_count() -> u64 {
+        std.sync.Shared.with_mutex<StubState, u64>(state, |mut st: StubState| -> u64 {
+            st.cmd_count
+        })
+    }
+
+    fn last_args() -> Vec<str> {
+        std.sync.Shared.with_mutex<StubState, Vec<str>>(state, |mut st: StubState| -> Vec<str> {
+            st.last_args.clone()
+        })
+    }
+
+    fn platform() -> str {
+        std.sync.Shared.with_mutex<StubState, str>(state, |mut st: StubState| -> str {
+            st.platform.clone()
+        })
+    }
+
+    fn terminal_size() -> TerminalSize {
+        std.sync.Shared.with_mutex<StubState, TerminalSize>(state, |mut st: StubState| -> TerminalSize {
+            TerminalSize { rows: st.terminal_rows, cols: st.terminal_cols }
+        })
+    }
+
+    fn read_file(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let found: Option<str> = .None
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            found = st.files.lookup(path)
+        })
+        match found {
+            .Some(text) => text,
+            .None => fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: path.clone() },
+        }
+    }
+
+    fn run(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let outcome: StubOutcome = .Missing
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.cmd_count += 1
+            st.last_timeout_ns = cmd.timeout_ns
+            st.last_args = cmd.args.clone()
+            let found = false
+            let ri = st.replies.len()
+            while ri > 0 && !found {
+                ri -= 1
+                if reply_matches(st.replies[ri], cmd) {
+                    if st.replies[ri].hang {
+                        outcome = .Hang
+                    } else {
+                        outcome = .Output { output: st.replies[ri].output.clone() }
+                    }
+                    found = true
+                }
+            }
+            if !found {
+                let ei = st.cmd_errors.len()
+                while ei > 0 && !found {
+                    ei -= 1
+                    if cmd_error_matches(st.cmd_errors[ei], cmd) {
+                        outcome = .Error { error: st.cmd_errors[ei].error.clone() }
+                        found = true
+                    }
+                }
+            }
+        })
+        match outcome {
+            .Output { output } => output,
+            .Error { error } => fail error,
+            .Hang => {
+                if cmd.timeout_ns > 0 {
+                    std.sys.Clock.Test.advance(std.time.nanos(cmd.timeout_ns))
+                    fail std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: cmd.program.clone() }
+                } else {
+                    fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: cmd.program.clone() }
+                }
+            },
+            .Missing => fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: cmd.program.clone() },
+        }
+    }
+
+    fn dns_resolve(host: str, timeout_ns: u64) -> DnsResult {
+        let err_out: Option<std.sys.DnsError> = .None
+        let addrs: Vec<str> = []
+        let found = false
+        let delay = 0u64
+        let hang = false
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            delay = st.dns_delay_ns
+            hang = st.dns_hang
+            match st.dns_errors.lookup(host) {
+                .Some(e) => err_out = .Some(e),
+                .None => match st.dns.lookup(host) {
+                    .Some(v) => {
+                        addrs = v
+                        found = true
+                    },
+                    .None => (),
+                },
+            }
+        })
+        if hang || (timeout_ns > 0 && delay >= timeout_ns) {
+            let waited = if timeout_ns > 0 { timeout_ns } else { delay }
+            if waited > 0 {
+                std.sys.Clock.Test.advance(std.time.nanos(waited))
+            }
+            let msg = if timeout_ns > 0 {
+                "DNS lookup timed out after ${timeout_ns / 1_000_000} ms"
+            } else {
+                "DNS lookup timed out"
+            };
+            return DnsResult { ok: false, addresses: [], error_class: "dns_timeout", error: msg }
+        }
+        if delay > 0 {
+            std.sys.Clock.Test.advance(std.time.nanos(delay))
+        }
+        match err_out {
+            .Some(e) => DnsResult {
+                ok: false,
+                addresses: [],
+                error_class: probe_dns_class(e),
+                error: probe_dns_text(e),
+            },
+            .None => if found && addrs.len() > 0 {
+                DnsResult { ok: true, addresses: addrs, error_class: "", error: "" }
+            } else {
+                DnsResult {
+                    ok: false,
+                    addresses: [],
+                    error_class: "dns_not_found",
+                    error: "host not found: ${host}",
+                }
+            },
+        }
+    }
+
+    fn tcp_connect(addr: std.sys.SocketAddr, timeout_ns: u64) fails { std.sys.IoError } {
+        let key = std.sys.SocketAddr.text(addr)
+        let err_out: Option<std.sys.IoError> = .None
+        let delay = 0u64
+        std.sync.Shared.with_mutex<StubState, ()>(state, |mut st: StubState| {
+            st.last_tcp_timeout_ns = timeout_ns
+            delay = st.tcp_delay_ns
+            err_out = st.tcp_errors.lookup(key)
+        })
+        if timeout_ns > 0 && delay >= timeout_ns {
+            std.sys.Clock.Test.advance(std.time.nanos(timeout_ns))
+            fail std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: key }
+        }
+        if delay > 0 {
+            std.sys.Clock.Test.advance(std.time.nanos(delay))
+        }
+        match err_out {
+            .Some(e) => fail e,
+            .None => (),
+        }
+    }
+}

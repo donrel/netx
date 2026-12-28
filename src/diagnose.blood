@@ -1,0 +1,730 @@
+/// `netx diagnose`: local environment → SSH bastion → remote route → remote TCP.
+namespace netx.diagnose
+
+/// Local environment outcome plus whether ssh was found.
+pub struct LocalEnv {
+    pub check: netx.model.CheckResult,
+    pub ssh_found: bool,
+}
+
+fn skipped_check(name: str, required: bool, location: str, target: str, reason: str, class: str) -> netx.model.CheckResult needs { std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    let c = netx.model.finish_check(name, .Skip, required, "", location, target, timing, reason.clone())
+    c.error_class = .Some(class.clone())
+    c.error = .Some(reason.clone())
+    c
+}
+
+/// Resolved diagnose target: direct host:port, http(s) URL or a named YAML profile.
+pub struct DiagnoseTarget {
+    pub host: str,
+    pub port: u16,
+    pub bastion: str,
+    pub timeout_ns: u64,
+    pub profile_name: Option<str>,
+    pub url: str = "",
+}
+
+/// Display label for a resolved target (profile name, URL or host:port).
+pub fn DiagnoseTarget.label(target: DiagnoseTarget) -> str {
+    if !target.url.is_empty() {
+        return target.url.clone()
+    }
+    match target.profile_name {
+        .Some(name) => name.clone(),
+        .None => "${target.host}:${target.port}",
+    }
+}
+
+fn parse_direct_endpoint(text: str) -> (str, u16) fails { netx.config.ConfigError } {
+    let res: Result<netx.check.Target, netx.check.TargetError> = try { netx.check.parse_target(text)? }
+    match res {
+        .Ok(target) => match target.kind {
+            .HostPort => (target.host.clone(), target.port),
+            _ => fail netx.config.ConfigError { message: "target '${text}' must be host:port (e.g. 192.168.0.75:3306)" },
+        },
+        .Err(err) => fail netx.config.ConfigError { message: err.message.clone() },
+    }
+}
+
+fn resolve_bastion(flag: Option<str>, fallback: str) -> str fails { netx.config.ConfigError } {
+    match flag {
+        .None => fallback.clone(),
+        .Some(alias) => {
+            if alias.is_empty() {
+                fail netx.config.ConfigError { message: "--bastion must not be empty" }
+            }
+            if !netx.config.valid_bastion(alias) {
+                fail netx.config.ConfigError { message: "--bastion '${alias}' is not a valid SSH Host alias" }
+            }
+            alias.clone()
+        },
+    }
+}
+
+/// Resolves CLI arguments into a direct target, URL or a named YAML profile.
+/// `http(s)://...` is parsed as a URL, an argument containing `:` as host:port, otherwise as a profile name.
+pub fn resolve_target(
+    target_arg: str,
+    bastion_flag: Option<str>,
+    config_path: Option<str>,
+    timeout_override: Option<u64>,
+) -> DiagnoseTarget needs { netx.probe.Probe, std.sys.Env } fails { netx.config.ConfigError } {
+    let is_url = target_arg.starts_with("http://") || target_arg.starts_with("https://") || target_arg.contains("://")
+    if is_url {
+        let res: Result<netx.check.Target, netx.check.TargetError> = try { netx.check.parse_target(target_arg)? }
+        let target = match res {
+            .Ok(t) => match t.kind {
+                .Url => t,
+                _ => fail netx.config.ConfigError { message: "target '${target_arg}' must be host:port or http(s):// URL" },
+            },
+            .Err(err) => fail netx.config.ConfigError { message: err.message.clone() },
+        }
+        match bastion_flag {
+            .Some(alias) => {
+                if alias.is_empty() {
+                    fail netx.config.ConfigError { message: "--bastion must not be empty" }
+                }
+                fail netx.config.ConfigError {
+                    message: "URL targets do not support --bastion; HTTP/TLS checks use local curl",
+                }
+            },
+            .None => (),
+        }
+        let timeout_ns = match timeout_override {
+            .Some(ns) => ns,
+            .None => 5_000_000_000,
+        }
+        DiagnoseTarget {
+            host: "",
+            port: 0,
+            bastion: "",
+            timeout_ns,
+            profile_name: .None,
+            url: target.raw.clone(),
+        }
+    } else if target_arg.contains(":") {
+        let endpoint = parse_direct_endpoint(target_arg)?
+        let bastion = resolve_bastion(bastion_flag, "")?
+        let timeout_ns = match timeout_override {
+            .Some(ns) => ns,
+            .None => 5_000_000_000,
+        }
+        DiagnoseTarget {
+            host: endpoint.0,
+            port: endpoint.1,
+            bastion,
+            timeout_ns,
+            profile_name: .None,
+            url: "",
+        }
+    } else {
+        let profile_res: Result<netx.config.Profile, netx.config.ConfigError> = try { resolve_profile(target_arg, config_path)? }
+        let profile = match profile_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                if e.message.starts_with("cannot read config") {
+                    fail netx.config.ConfigError {
+                        message: "${e.message}; or pass host:port directly (e.g. netx diagnose 192.168.0.75:3306)",
+                    }
+                } else {
+                    fail e
+                }
+            },
+        }
+        let bastion = resolve_bastion(bastion_flag, profile.bastion.clone())?
+        let timeout_ns = match timeout_override {
+            .Some(ns) => ns,
+            .None => profile.timeout_ns,
+        }
+        DiagnoseTarget {
+            host: profile.target_host.clone(),
+            port: profile.target_port,
+            bastion,
+            timeout_ns,
+            profile_name: .Some(profile.name.clone()),
+            url: "",
+        }
+    }
+}
+
+/// Resolves the config path and loads one profile.
+pub fn resolve_profile(profile_name: str, config_path: Option<str>) -> netx.config.Profile
+    needs { netx.probe.Probe, std.sys.Env }
+    fails { netx.config.ConfigError } {
+    let path = match config_path {
+        .Some(p) => if !p.is_empty() {
+            p.clone()
+        } else {
+            fail netx.config.ConfigError { message: "--config path must not be empty" }
+        },
+        .None => match std.sys.Env.var("HOME") {
+            .Some(home) => std.path.join(home, ".config/netx/config.yaml"),
+            .None => fail netx.config.ConfigError { message: "HOME is not set; pass --config PATH" },
+        },
+    }
+    let text = ""
+    try { text = netx.probe.Probe.read_file(path)? } catch {
+        std.sys.IoError { kind, path: p } => {
+            let msg = std.sys.IoKind.message(kind)
+            fail netx.config.ConfigError { message: "cannot read config ${p}: ${msg}" }
+        },
+        std.Malformed { .. } => {
+            fail netx.config.ConfigError { message: "config ${path} is not valid UTF-8" }
+        },
+    }
+    netx.config.load_profile(text, profile_name, path)?
+}
+
+fn ssh_failure_class(stderr: str) -> str {
+    if netx.util.contains_ci(stderr, "permission denied") || netx.util.contains_ci(stderr, "authentication failed") {
+        "ssh_auth_failed"
+    } else if netx.util.contains_ci(stderr, "host key verification failed") {
+        "ssh_host_key_failed"
+    } else if netx.util.contains_ci(stderr, "timed out") || netx.util.contains_ci(stderr, "connection timed out") {
+        "ssh_timeout"
+    } else if netx.util.contains_ci(stderr, "connection refused") {
+        "ssh_refused"
+    } else if netx.util.contains_ci(stderr, "could not resolve hostname") {
+        "ssh_dns_failed"
+    } else if netx.util.contains_ci(stderr, "no route to host") {
+        "ssh_no_route"
+    } else if netx.util.contains_ci(stderr, "network is unreachable") {
+        "ssh_network_unreachable"
+    } else if netx.util.contains_ci(stderr, "connection closed") {
+        "ssh_connection_closed"
+    } else {
+        "ssh_failed"
+    }
+}
+
+fn ssh_failure_summary(class: str) -> str {
+    if class == "ssh_auth_failed" {
+        "SSH authentication failed"
+    } else if class == "ssh_host_key_failed" {
+        "SSH host key verification failed"
+    } else if class == "ssh_timeout" {
+        "SSH connection timed out"
+    } else if class == "ssh_refused" {
+        "SSH connection refused"
+    } else if class == "ssh_dns_failed" {
+        "SSH host name could not be resolved"
+    } else if class == "ssh_no_route" || class == "ssh_network_unreachable" {
+        "SSH destination unreachable"
+    } else {
+        "SSH connection failed"
+    }
+}
+
+fn is_tool_missing_output(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 127u8,
+        _ => false,
+    }
+}
+
+fn ssh_args(bastion: str, remote_cmd: str, timeout_ns: u64) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("-T")
+    args.push("-o")
+    args.push("BatchMode=yes")
+    args.push("-o")
+    let secs = if timeout_ns > 0 { netx.util.ceil_seconds(timeout_ns) } else { 5u64 }
+    args.push("ConnectTimeout=${secs}")
+    args.push(bastion.clone())
+    args.push(remote_cmd.clone())
+    args
+}
+
+fn local_env_check(platform: str, budget: netx.util.Budget, step_cap_ns: u64) -> LocalEnv needs { netx.probe.Probe, std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    if budget.exhausted() {
+        let c = netx.model.finish_check("Local network", .Skip, true, "", "local", "local", timing, "skipped: overall timeout budget exhausted")
+        c.error_class = .Some("timeout_budget_exhausted")
+        c.error = .Some("overall timeout budget exhausted before local environment check")
+        return LocalEnv { check: c, ssh_found: false }
+    }
+    let args: Vec<str> = ["ssh"]
+    let cmd_text = netx.util.command_line("which", args)
+    let timeout_ns = budget.timeout_for(step_cap_ns)
+    let res: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command("which", args, timeout_ns))? }
+    let ssh_path = ""
+    let ssh_found = false
+    match res {
+        .Err(err) => {
+            let c = netx.model.finish_check("Local network", .Fail, true, "", "local", "local", timing, "could not verify ssh availability")
+            c.error_class = .Some("tool_check_failed")
+            c.error = .Some(netx.util.io_error_text(err))
+            c.command = .Some(cmd_text)
+            return LocalEnv { check: c, ssh_found: false }
+        },
+        .Ok(out) => {
+            if !netx.util.exited_zero(out.status) || out.stdout.trim().is_empty() {
+                let err_text = out.stderr.trim()
+                let c = netx.model.finish_check("Local network", .Fail, true, "", "local", "local", timing, "ssh not found")
+                c.error_class = .Some("tool_missing")
+                c.error = .Some(if err_text.is_empty() { "required dependency not found: ssh" } else { err_text.clone() })
+                let c2 = netx.util.attach_output_evidence(move c, cmd_text, out)
+                return LocalEnv { check: c2, ssh_found: false }
+            }
+            ssh_found = true
+            ssh_path = out.stdout.trim().clone()
+        },
+    }
+
+    let route_check = netx.doctor.default_route_check(platform, budget, step_cap_ns)
+    let dns_check = netx.doctor.dns_config_check(platform, budget, step_cap_ns)
+    let route_ok = route_check.status is .Pass
+    let dns_ok = dns_check.status is .Pass
+    let route_text = route_check.summary.clone()
+    let dns_text = dns_check.summary.clone()
+
+    let summary = if route_ok && dns_ok {
+        "Default route: ${route_text} · DNS: ${dns_text}"
+    } else {
+        let route_part = if route_ok { route_text.clone() } else { "unavailable" }
+        let dns_part = if dns_ok { dns_text.clone() } else { "unavailable" }
+        "ssh found · Default route: ${route_part} · DNS: ${dns_part}"
+    };
+    let status: netx.model.Status = if route_ok && dns_ok { .Pass } else { .Warn };
+    let c = netx.model.finish_check("Local network", status, true, "", "local", "local", timing, summary)
+    c.command = .Some(cmd_text)
+    c.details.push(netx.model.Detail { label: "ssh", value: "found (${ssh_path})" })
+    if route_ok {
+        // Route interface/gateway are already in the summary; keep details only for failures.
+    } else {
+        let err_text = match route_check.error { .Some(e) => e, .None => route_check.summary.clone() }
+        c.details.push(netx.model.Detail { label: "default_route_error", value: err_text })
+        if route_check.error_class is .Some(class) {
+            let cl = route_check.error_class ?? ""
+            c.details.push(netx.model.Detail { label: "default_route_error_class", value: cl })
+        }
+        if route_check.command is .Some(cmd) {
+            let cmd_text = route_check.command ?? ""
+            c.details.push(netx.model.Detail { label: "default_route_command", value: cmd_text })
+        }
+        if route_check.exit_code is .Some(code) {
+            let code_text = "${route_check.exit_code ?? 0}"
+            c.details.push(netx.model.Detail { label: "default_route_exit_code", value: code_text })
+        }
+        if route_check.stderr is .Some(text) {
+            let raw = route_check.stderr ?? ""
+            c.details.push(netx.model.Detail { label: "default_route_stderr", value: raw })
+        }
+    }
+    if dns_ok {
+        // DNS servers are already in the summary; keep details only for failures.
+    } else {
+        let err_text = match dns_check.error { .Some(e) => e, .None => dns_check.summary.clone() }
+        c.details.push(netx.model.Detail { label: "dns_error", value: err_text })
+        if dns_check.command is .Some(cmd) {
+            let cmd_text = dns_check.command ?? ""
+            c.details.push(netx.model.Detail { label: "dns_command", value: cmd_text })
+        }
+        if dns_check.exit_code is .Some(code) {
+            let code_text = "${dns_check.exit_code ?? 0}"
+            c.details.push(netx.model.Detail { label: "dns_exit_code", value: code_text })
+        }
+        if dns_check.stderr is .Some(text) {
+            let raw = dns_check.stderr ?? ""
+            c.details.push(netx.model.Detail { label: "dns_stderr", value: raw })
+        }
+    }
+    LocalEnv { check: c, ssh_found }
+}
+
+fn ssh_bastion_check(bastion: str, budget: netx.util.Budget, step_cap_ns: u64) -> netx.model.CheckResult needs { netx.probe.Probe, std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    if budget.exhausted() {
+        let c = netx.model.finish_check("SSH bastion", .Skip, true, "", "local", bastion, timing, "skipped: overall timeout budget exhausted")
+        c.error_class = .Some("timeout_budget_exhausted")
+        c.error = .Some("overall timeout budget exhausted before SSH check")
+        return c
+    }
+    let timeout_ns = budget.timeout_for(step_cap_ns)
+    let args = ssh_args(bastion, "true", timeout_ns)
+    let cmd_text = netx.util.command_line("ssh", args)
+    let res: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command("ssh", args, timeout_ns))? }
+    match res {
+        .Err(err) => {
+            let timed_out = match err.kind { .TimedOut => true, _ => false }
+            let missing = match err.kind { .NotFound => true, _ => false }
+            let status: netx.model.Status = if missing { .Skip } else { .Fail };
+            let class = if missing { "tool_missing" } else if timed_out { "ssh_timeout" } else { "ssh_command_failed" };
+            let summary = if missing {
+                "ssh not found"
+            } else if timed_out {
+                "SSH connection timed out"
+            } else {
+                "SSH command failed to start"
+            };
+            let c = netx.model.finish_check("SSH bastion", status, true, "", "local", bastion, timing, summary)
+            c.error_class = .Some(class)
+            c.error = .Some(netx.util.io_error_text(err))
+            c.command = .Some(cmd_text)
+            c
+        },
+        .Ok(out) => {
+            let elapsed = netx.model.elapsed_ms(timing.started_ns, std.sys.Clock.now())
+            if netx.util.exited_zero(out.status) {
+                let summary = "${bastion} · connection established · ${netx.model.format_duration(elapsed)}"
+                let c = netx.model.finish_check("SSH bastion", .Pass, true, "", "local", bastion, timing, summary)
+                c.command = .Some(cmd_text)
+                c.exit_code = netx.util.exit_code_of(out.status)
+                c
+            } else {
+                let err_text = out.stderr.trim()
+                let class = ssh_failure_class(err_text)
+                let show_hint = class == "ssh_auth_failed" || class == "ssh_host_key_failed"
+                let summary = "${bastion} · ${ssh_failure_summary(class)} · ${netx.model.format_duration(elapsed)}"
+                let c = netx.model.finish_check("SSH bastion", .Fail, true, "", "local", bastion, timing, summary)
+                c.error_class = .Some(class)
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                if show_hint {
+                    c.details.push(netx.model.Detail {
+                        label: "hint",
+                        value: "run 'ssh ${bastion}' manually to confirm interactive authentication",
+                    })
+                }
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            }
+        },
+    }
+}
+
+fn remote_route_check(bastion: str, host: str, budget: netx.util.Budget, step_cap_ns: u64) -> netx.model.CheckResult needs { netx.probe.Probe, std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    if budget.exhausted() {
+        let c = netx.model.finish_check("Remote route", .Skip, true, "", bastion, host, timing, "skipped: overall timeout budget exhausted")
+        c.error_class = .Some("timeout_budget_exhausted")
+        c.error = .Some("overall timeout budget exhausted before remote route check")
+        return c
+    }
+    let timeout_ns = budget.timeout_for(step_cap_ns)
+    let remote_cmd = "ip route get ${host}"
+    let args = ssh_args(bastion, remote_cmd, timeout_ns)
+    let cmd_text = netx.util.command_line("ssh", args)
+    let res: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command("ssh", args, timeout_ns))? }
+    match res {
+        .Err(err) => {
+            let timed_out = match err.kind { .TimedOut => true, _ => false }
+            let class = if timed_out { "remote_route_timeout" } else { "ssh_command_failed" };
+            let summary = if timed_out { "remote route lookup timed out" } else { "remote route command failed to start" };
+            let c = netx.model.finish_check("Remote route", .Fail, true, "", bastion, host, timing, summary)
+            c.error_class = .Some(class)
+            c.error = .Some(netx.util.io_error_text(err))
+            c.command = .Some(cmd_text)
+            c
+        },
+        .Ok(out) => {
+            let err_text = out.stderr.trim()
+            if netx.util.exited_zero(out.status) {
+                let info = netx.check.parse_linux_route(out.stdout)
+                if info.interface.is_empty() {
+                    let c = netx.model.finish_check("Remote route", .Unknown, true, "", bastion, host, timing, "remote route output could not be parsed")
+                    c.error_class = .Some("route_parse_failed")
+                    c.error = .Some("no interface/dev found in remote ip route output")
+                    return netx.util.attach_output_evidence(move c, cmd_text, out)
+                }
+                let via = if info.gateway.is_empty() {
+                    "via ${info.interface}"
+                } else {
+                    "via ${info.interface} → ${info.gateway}"
+                };
+                let summary = "Bastion has a route to ${host} ${via}"
+                let c = netx.model.finish_check("Remote route", .Pass, true, "", bastion, host, timing, summary)
+                c.command = .Some(cmd_text)
+                c.exit_code = netx.util.exit_code_of(out.status)
+                c.details.push(netx.model.Detail { label: "interface", value: info.interface })
+                if !info.gateway.is_empty() {
+                    c.details.push(netx.model.Detail { label: "gateway", value: info.gateway })
+                }
+                c
+            } else if is_tool_missing_output(out) || netx.util.contains_ci(err_text, "not found") || netx.util.contains_ci(err_text, "command not found") {
+                let c = netx.model.finish_check("Remote route", .Skip, true, "", bastion, host, timing, "remote route tool (ip) is not available")
+                c.error_class = .Some("remote_tool_missing")
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            } else if netx.util.contains_ci(err_text, "network is unreachable") || netx.util.contains_ci(err_text, "no route to host") || netx.util.contains_ci(err_text, "rtnetlink answers") {
+                let c = netx.model.finish_check("Remote route", .Fail, true, "", bastion, host, timing, "Bastion has no route to ${host}")
+                c.error_class = .Some("remote_no_route")
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            } else if (out.status is .Code { code }) && code == 255u8 {
+                let class = ssh_failure_class(err_text)
+                let summary = "${ssh_failure_summary(class)} during remote route check"
+                let c = netx.model.finish_check("Remote route", .Fail, true, "", bastion, host, timing, summary)
+                c.error_class = .Some(class)
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            } else {
+                let c = netx.model.finish_check("Remote route", .Fail, true, "", bastion, host, timing, "remote route lookup failed")
+                c.error_class = .Some("remote_route_failed")
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            }
+        },
+    }
+}
+
+fn remote_tcp_check(bastion: str, host: str, port: u16, budget: netx.util.Budget, step_cap_ns: u64) -> netx.model.CheckResult needs { netx.probe.Probe, std.sys.Clock } {
+    let timing = netx.model.start_timing()
+    let target = "${host}:${port}"
+    if budget.exhausted() {
+        let c = netx.model.finish_check("Remote TCP", .Skip, true, "", bastion, target, timing, "skipped: overall timeout budget exhausted")
+        c.error_class = .Some("timeout_budget_exhausted")
+        c.error = .Some("overall timeout budget exhausted before remote TCP check")
+        return c
+    }
+    let timeout_ns = budget.timeout_for(step_cap_ns)
+    let wait_secs = if timeout_ns > 0 { netx.util.ceil_seconds(timeout_ns) } else { 5u64 }
+    let remote_cmd = "nc -zv -w ${wait_secs} ${host} ${port}"
+    let args = ssh_args(bastion, remote_cmd, timeout_ns)
+    let cmd_text = netx.util.command_line("ssh", args)
+    let res: Result<std.sys.Output, std.sys.IoError> = try { netx.probe.Probe.run(netx.util.make_command("ssh", args, timeout_ns))? }
+    match res {
+        .Err(err) => {
+            let timed_out = match err.kind { .TimedOut => true, _ => false }
+            let elapsed = netx.model.elapsed_ms(timing.started_ns, std.sys.Clock.now())
+            let class = if timed_out { "tcp_timeout" } else { "ssh_command_failed" };
+            let summary = if timed_out {
+                "${target} · connection timed out · ${netx.model.format_duration(elapsed)}"
+            } else {
+                "remote TCP command failed to start"
+            };
+            let c = netx.model.finish_check("Remote TCP", .Fail, true, "", bastion, target, timing, summary)
+            c.error_class = .Some(class)
+            c.error = .Some(netx.util.io_error_text(err))
+            c.command = .Some(cmd_text)
+            c
+        },
+        .Ok(out) => {
+            let elapsed = netx.model.elapsed_ms(timing.started_ns, std.sys.Clock.now())
+            let err_text = out.stderr.trim()
+            if netx.util.exited_zero(out.status) {
+                let summary = "${target} · connection established · ${netx.model.format_duration(elapsed)}"
+                let c = netx.model.finish_check("Remote TCP", .Pass, true, "", bastion, target, timing, summary)
+                c.command = .Some(cmd_text)
+                c.exit_code = netx.util.exit_code_of(out.status)
+                c
+            } else if is_tool_missing_output(out) || netx.util.contains_ci(err_text, "not found") || netx.util.contains_ci(err_text, "command not found") {
+                let c = netx.model.finish_check("Remote TCP", .Skip, true, "", bastion, target, timing, "remote TCP tool (nc) is not available")
+                c.error_class = .Some("remote_tool_missing")
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            } else if (out.status is .Code { code }) && code == 255u8 {
+                let class = ssh_failure_class(err_text)
+                let summary = "${ssh_failure_summary(class)} during remote TCP check"
+                let c = netx.model.finish_check("Remote TCP", .Fail, true, "", bastion, target, timing, summary)
+                c.error_class = .Some(class)
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            } else {
+                let class = if netx.util.contains_ci(err_text, "timed out") || netx.util.contains_ci(err_text, "timeout") {
+                    "tcp_timeout"
+                } else if netx.util.contains_ci(err_text, "refused") {
+                    "tcp_refused"
+                } else if netx.util.contains_ci(err_text, "no route to host") {
+                    "tcp_no_route"
+                } else if netx.util.contains_ci(err_text, "network is unreachable") {
+                    "tcp_network_unreachable"
+                } else if netx.util.contains_ci(err_text, "name or service not known") || netx.util.contains_ci(err_text, "temporary failure in name resolution") || netx.util.contains_ci(err_text, "could not resolve") {
+                    "dns_error"
+                } else {
+                    "tcp_failed"
+                };
+                let reason = if class == "tcp_timeout" {
+                    "connection timed out"
+                } else if class == "tcp_refused" {
+                    "connection refused"
+                } else if class == "tcp_no_route" {
+                    "no route to host"
+                } else if class == "tcp_network_unreachable" {
+                    "network unreachable"
+                } else if class == "dns_error" {
+                    "remote DNS resolution failed"
+                } else {
+                    "connection failed"
+                };
+                let summary = "${target} · ${reason} · ${netx.model.format_duration(elapsed)}"
+                let c = netx.model.finish_check("Remote TCP", .Fail, true, "", bastion, target, timing, summary)
+                c.error_class = .Some(class)
+                c.error = .Some(if err_text.is_empty() { netx.util.exit_status_text(out.status) } else { err_text.clone() })
+                netx.util.attach_output_evidence(move c, cmd_text, out)
+            }
+        },
+    }
+}
+
+fn run_local_direct(host: str, port: u16, timeout_ns: u64) -> netx.model.Report needs { netx.probe.Probe, std.sys.Clock } {
+    let timeouts = netx.util.Timeouts.from_step(timeout_ns, 3)
+    let endpoint = "${host}:${port}"
+    let target = netx.check.Target {
+        kind: .HostPort,
+        raw: endpoint.clone(),
+        host: host.clone(),
+        port,
+        scheme: "",
+    }
+    let check_report = netx.check.run_check(target, timeouts)
+    let checks = check_report.checks.clone()
+    let summary = netx.model.summarize(checks)
+    let exit_code = netx.model.exit_code_for(checks)
+    netx.model.Report {
+        command: "diagnose",
+        target: endpoint,
+        started_at: check_report.started_at.clone(),
+        ended_at: check_report.ended_at.clone(),
+        duration_ms: check_report.duration_ms,
+        summary,
+        note: "This test verifies DNS, local route and TCP reachability from this machine only; it does not authenticate to the service.",
+        checks,
+        exit_code,
+    }
+}
+
+fn run_local_url(url: str, timeout_ns: u64) -> netx.model.Report needs { netx.probe.Probe, std.sys.Clock } {
+    let timeouts = netx.util.Timeouts.from_step(timeout_ns, 3)
+    let note = "This test verifies HTTP(S) reachability from this machine only; it does not authenticate to the service."
+    let res: Result<netx.check.Target, netx.check.TargetError> = try { netx.check.parse_target(url)? }
+    match res {
+        .Ok(target) => {
+            let check_report = netx.check.run_check(target, timeouts)
+            let checks = check_report.checks.clone()
+            let summary = netx.model.summarize(checks)
+            let exit_code = netx.model.exit_code_for(checks)
+            netx.model.Report {
+                command: "diagnose",
+                target: url.clone(),
+                started_at: check_report.started_at.clone(),
+                ended_at: check_report.ended_at.clone(),
+                duration_ms: check_report.duration_ms,
+                summary,
+                note,
+                checks,
+                exit_code,
+            }
+        },
+        .Err(err) => {
+            let timing = netx.model.start_timing()
+            let c = netx.model.finish_check("Target", .Fail, true, "", "local", url.clone(), timing, "invalid target")
+            c.error_class = .Some("invalid_target")
+            c.error = .Some(err.message.clone())
+            let checks: Vec<netx.model.CheckResult> = [c]
+            let summary = netx.model.summarize(checks)
+            let exit_code = netx.model.exit_code_for(checks)
+            netx.model.Report {
+                command: "diagnose",
+                target: url.clone(),
+                started_at: timing.started_at.clone(),
+                ended_at: netx.model.now_timestamp(),
+                duration_ms: netx.model.elapsed_ms(timing.started_ns, std.sys.Clock.now()),
+                summary,
+                note,
+                checks,
+                exit_code,
+            }
+        },
+    }
+}
+
+/// Runs diagnose for a resolved direct target, URL or profile.
+pub fn run_diagnose_spec(spec: DiagnoseTarget) -> netx.model.Report needs { netx.probe.Probe, std.sys.Clock } {
+    if !spec.url.is_empty() {
+        return run_local_url(spec.url, spec.timeout_ns)
+    }
+    if spec.bastion.is_empty() {
+        return run_local_direct(spec.host, spec.port, spec.timeout_ns)
+    }
+    let named = match spec.profile_name {
+        .Some(_) => true,
+        .None => false,
+    }
+    let label = match spec.profile_name {
+        .Some(name) => name.clone(),
+        .None => "${spec.host}:${spec.port}",
+    }
+    let profile = netx.config.Profile {
+        name: label,
+        description: "",
+        target_host: spec.host.clone(),
+        target_port: spec.port,
+        protocol: "tcp",
+        bastion: spec.bastion.clone(),
+        timeout_ns: spec.timeout_ns,
+        source_path: "",
+    }
+    let report = run_diagnose(profile)
+    if named {
+        report
+    } else {
+        report.profile = .None
+        report
+    }
+}
+
+/// Runs `netx diagnose` for one loaded profile.
+pub fn run_diagnose(profile: netx.config.Profile) -> netx.model.Report needs { netx.probe.Probe, std.sys.Clock } {
+    let started_at = netx.model.now_timestamp()
+    let started_ns = std.sys.Clock.now()
+    let timeouts = netx.util.Timeouts.from_step(profile.timeout_ns, 4)
+    let budget = netx.util.Budget.start(timeouts.overall_ns)
+    let platform = netx.probe.Probe.platform()
+    let target = "${profile.target_host}:${profile.target_port}"
+    let checks: Vec<netx.model.CheckResult> = []
+
+    let local = local_env_check(platform, budget, timeouts.step_ns)
+    let ssh_found = local.ssh_found
+    checks.push(local.check)
+
+    let ssh_ok = false
+    if !ssh_found {
+        checks.push(skipped_check("SSH bastion", true, "local", profile.bastion, "skipped: ssh tool is not available", "dependency_failed"))
+    } else {
+        let ssh_check = ssh_bastion_check(profile.bastion, budget, timeouts.step_ns)
+        ssh_ok = ssh_check.status is .Pass
+        checks.push(ssh_check)
+    }
+
+    if !ssh_ok {
+        checks.push(skipped_check("Remote route", true, profile.bastion, profile.target_host, "skipped: SSH bastion unavailable", "dependency_failed"))
+        checks.push(skipped_check("Remote TCP", true, profile.bastion, target, "skipped: SSH bastion unavailable", "dependency_failed"))
+    } else {
+        checks.push(remote_route_check(profile.bastion, profile.target_host, budget, timeouts.step_ns))
+        checks.push(remote_tcp_check(profile.bastion, profile.target_host, profile.target_port, budget, timeouts.step_ns))
+    }
+
+    let ssh_passed = false
+    let remote_tcp_failed = false
+    for c in checks {
+        if c.name == "SSH bastion" && c.status is .Pass {
+            ssh_passed = true
+        }
+        if c.name == "Remote TCP" && c.status is .Fail {
+            remote_tcp_failed = true
+        }
+    }
+    let summary = if remote_tcp_failed && ssh_passed {
+        "Remote TCP check failed; SSH access worked in this test. The error does not establish the root cause."
+    } else if !ssh_passed {
+        "SSH bastion check failed; remote checks were skipped."
+    } else {
+        netx.model.summarize(checks)
+    };
+    let note = "This test verifies TCP reachability only; it does not authenticate to the service.";
+    let ended_at = netx.model.now_timestamp();
+    let duration_ms = netx.model.elapsed_ms(started_ns, std.sys.Clock.now())
+    let exit_code = netx.model.exit_code_for(checks)
+    netx.model.Report {
+        command: "diagnose",
+        profile: .Some(profile.name.clone()),
+        target,
+        started_at,
+        ended_at,
+        duration_ms,
+        summary,
+        note,
+        checks,
+        exit_code,
+    }
+}

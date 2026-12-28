@@ -1,0 +1,549 @@
+namespace netx.diagnose
+
+const T_DIAG_ROUTE: str = """
+   route to: default
+destination: default
+    gateway: 192.168.1.1
+  interface: en0
+"""
+
+const T_DIAG_DNS: str = """
+resolver #1
+  nameserver[0] : 192.168.1.1
+"""
+
+fn t_profile(timeout: str) -> netx.config.Profile fails { netx.config.ConfigError } {
+    let yaml = """
+profiles:
+  rds-prod:
+    description: Production RDS through bastion
+    target:
+      host: 192.168.0.75
+      port: 3306
+      protocol: tcp
+    path:
+      bastion: prod-bastion
+    timeout: ${timeout}
+"""
+    netx.config.load_profile(yaml, "rds-prod", "test-config.yaml")?
+}
+
+fn t_ssh_args(remote_cmd: str, timeout_secs: u64) -> Vec<str> {
+    ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=${timeout_secs}", "prod-bastion", remote_cmd.clone()]
+}
+
+fn t_script_local_ok() needs { netx.probe.ProbeStub } {
+    netx.probe.ProbeStub.set_platform("macos")
+    netx.probe.ProbeStub.set_cmd("which", ["ssh"], "/usr/bin/ssh\n", "", 0)
+    netx.probe.ProbeStub.set_cmd("route", ["-n", "get", "default"], T_DIAG_ROUTE, "", 0)
+    netx.probe.ProbeStub.set_cmd("scutil", ["--dns"], T_DIAG_DNS, "", 0)
+}
+
+fn t_script_chain_ok() needs { netx.probe.ProbeStub } {
+    t_script_local_ok()
+    netx.probe.ProbeStub.set_cmd("ssh", t_ssh_args("true", 5), "", "", 0)
+    netx.probe.ProbeStub.set_cmd(
+        "ssh",
+        t_ssh_args("ip route get 192.168.0.75", 5),
+        "192.168.0.75 via 10.0.0.1 dev eth0 src 10.0.0.5 uid 1000\n",
+        "",
+        0,
+    )
+    netx.probe.ProbeStub.set_cmd(
+        "ssh",
+        t_ssh_args("nc -zv -w 5 192.168.0.75 3306", 5),
+        "",
+        "Connection to 192.168.0.75 3306 port [tcp/mysql] succeeded!",
+        0,
+    )
+}
+
+fn t_index(report: netx.model.Report, name: str) -> u64 {
+    for i in 0..report.checks.len() {
+        if report.checks[i].name == name {
+            return i
+        }
+    }
+    9999
+}
+
+fn t_detail_value(c: netx.model.CheckResult, label: str) -> str {
+    for d in c.details {
+        if d.label == label {
+            return d.value.clone()
+        }
+    }
+    ""
+}
+
+test "diagnose runs local, SSH, remote route and remote TCP end to end" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_chain_ok()
+        let report = run_diagnose(t_profile("5s")?)
+        assert report.command == "diagnose"
+        assert report.profile is .Some("rds-prod")
+        assert report.target == "192.168.0.75:3306"
+        assert report.exit_code == 0
+        assert report.summary == "all checks passed"
+        assert report.note.contains("does not authenticate")
+        assert report.checks.len() == 4
+
+        let local = report.checks[0]
+        assert local.name == "Local network" && local.status is .Pass
+        assert local.summary.contains("Default route: en0 → 192.168.1.1")
+        assert local.summary.contains("DNS: 192.168.1.1")
+        assert t_detail_value(local, "ssh").contains("/usr/bin/ssh")
+
+        let ssh = report.checks[1]
+        assert ssh.name == "SSH bastion" && ssh.status is .Pass
+        assert ssh.location == "local" && ssh.target == "prod-bastion"
+        assert ssh.summary.contains("prod-bastion · connection established")
+        assert (ssh.command ?? "").contains("ssh -T -o BatchMode=yes -o ConnectTimeout=5 prod-bastion true")
+        assert ssh.exit_code is .Some(0)
+
+        let route = report.checks[2]
+        assert route.name == "Remote route" && route.status is .Pass
+        assert route.location == "prod-bastion" && route.target == "192.168.0.75"
+        assert route.summary == "Bastion has a route to 192.168.0.75 via eth0 → 10.0.0.1"
+        assert (route.command ?? "").contains("ip route get 192.168.0.75")
+        assert route.exit_code is .Some(0)
+
+        let tcp = report.checks[3]
+        assert tcp.name == "Remote TCP" && tcp.status is .Pass
+        assert tcp.location == "prod-bastion" && tcp.target == "192.168.0.75:3306"
+        assert tcp.summary.contains("192.168.0.75:3306 · connection established")
+        assert (tcp.command ?? "").contains("nc -zv -w 5 192.168.0.75 3306")
+        assert tcp.exit_code is .Some(0)
+    }
+}
+
+test "diagnose SSH authentication failure preserves stderr and skips remote checks" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_chain_ok()
+        netx.probe.ProbeStub.set_cmd("ssh", t_ssh_args("true", 5), "", "Permission denied (publickey).", 255)
+        let report = run_diagnose(t_profile("5s")?)
+        assert report.exit_code == 1
+        assert report.summary.contains("SSH bastion check failed")
+        let ssh = report.checks[t_index(report, "SSH bastion")]
+        assert ssh.status is .Fail
+        assert ssh.error_class is .Some("ssh_auth_failed")
+        assert ssh.exit_code is .Some(255)
+        assert (ssh.error ?? "").contains("Permission denied")
+        assert (ssh.stderr ?? "").contains("Permission denied")
+        assert (ssh.command ?? "").contains("BatchMode=yes")
+        let route = report.checks[t_index(report, "Remote route")]
+        assert route.status is .Skip && route.required
+        assert route.error_class is .Some("dependency_failed")
+        let tcp = report.checks[t_index(report, "Remote TCP")]
+        assert tcp.status is .Skip && tcp.required
+        assert tcp.error_class is .Some("dependency_failed")
+        assert netx.probe.ProbeStub.cmd_count() == 4
+    }
+}
+
+test "diagnose SSH timeout is bounded by profile timeout and keeps command evidence" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_local_ok()
+        netx.probe.ProbeStub.set_cmd_hang("ssh", t_ssh_args("true", 1))
+        let report = run_diagnose(t_profile("1s")?)
+        assert report.exit_code == 1
+        let ssh = report.checks[t_index(report, "SSH bastion")]
+        assert ssh.status is .Fail
+        assert ssh.error_class is .Some("ssh_timeout")
+        assert (ssh.error ?? "").contains("timed out")
+        assert ssh.exit_code is .None
+        assert ssh.stdout is .None && ssh.stderr is .None
+        assert (ssh.command ?? "").contains("ConnectTimeout=1")
+        assert ssh.duration_ms == 1000
+        assert netx.probe.ProbeStub.last_cmd_timeout_ns() == 1_000_000_000
+        assert report.checks[t_index(report, "Remote TCP")].status is .Skip
+    }
+}
+
+test "diagnose remote route failure does not override a successful remote TCP result" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_chain_ok()
+        netx.probe.ProbeStub.set_cmd(
+            "ssh",
+            t_ssh_args("ip route get 192.168.0.75", 5),
+            "",
+            "RTNETLINK answers: Network is unreachable",
+            2,
+        )
+        let report = run_diagnose(t_profile("5s")?)
+        assert report.exit_code == 1
+        assert report.summary == "Remote route failed"
+        let route = report.checks[t_index(report, "Remote route")]
+        assert route.status is .Fail
+        assert route.error_class is .Some("remote_no_route")
+        assert route.exit_code is .Some(2)
+        assert (route.error ?? "").contains("Network is unreachable")
+        let tcp = report.checks[t_index(report, "Remote TCP")]
+        assert tcp.status is .Pass
+    }
+}
+
+test "diagnose remote missing tools are SKIP and do not fabricate failures" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_chain_ok()
+        netx.probe.ProbeStub.set_cmd("ssh", t_ssh_args("ip route get 192.168.0.75", 5), "", "sh: 1: ip: not found", 127)
+        let report = run_diagnose(t_profile("5s")?)
+        assert report.exit_code == 1
+        assert report.summary == "Remote route not completed"
+        let route = report.checks[t_index(report, "Remote route")]
+        assert route.status is .Skip && route.required
+        assert route.error_class is .Some("remote_tool_missing")
+        assert route.exit_code is .Some(127)
+        assert (route.error ?? "").contains("ip: not found")
+        assert report.checks[t_index(report, "Remote TCP")].status is .Pass
+    }
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_chain_ok()
+        netx.probe.ProbeStub.set_cmd("ssh", t_ssh_args("nc -zv -w 5 192.168.0.75 3306", 5), "", "sh: 1: nc: not found", 127)
+        let report = run_diagnose(t_profile("5s")?)
+        assert report.exit_code == 1
+        assert report.summary == "Remote TCP not completed"
+        let tcp = report.checks[t_index(report, "Remote TCP")]
+        assert tcp.status is .Skip && tcp.required
+        assert tcp.error_class is .Some("remote_tool_missing")
+        assert report.checks[t_index(report, "SSH bastion")].status is .Pass
+    }
+}
+
+test "diagnose remote TCP timeout reports exact command, exit code and stderr" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_chain_ok()
+        netx.probe.ProbeStub.set_cmd(
+            "ssh",
+            t_ssh_args("nc -zv -w 5 192.168.0.75 3306", 5),
+            "",
+            "nc: connect to 192.168.0.75 port 3306 (tcp) failed: Connection timed out",
+            1,
+        )
+        let report = run_diagnose(t_profile("5s")?)
+        assert report.exit_code == 1
+        assert report.summary == "Remote TCP check failed; SSH access worked in this test. The error does not establish the root cause."
+        let ssh = report.checks[t_index(report, "SSH bastion")]
+        assert ssh.status is .Pass
+        let tcp = report.checks[t_index(report, "Remote TCP")]
+        assert tcp.status is .Fail
+        assert tcp.error_class is .Some("tcp_timeout")
+        assert tcp.summary.contains("192.168.0.75:3306 · connection timed out")
+        assert tcp.exit_code is .Some(1)
+        assert (tcp.command ?? "").contains("ssh -T -o BatchMode=yes -o ConnectTimeout=5 prod-bastion 'nc -zv -w 5 192.168.0.75 3306'")
+        assert (tcp.stderr ?? "").contains("Connection timed out")
+        assert (tcp.error ?? "").contains("Connection timed out")
+        assert report.note.contains("does not authenticate")
+    }
+}
+
+test "diagnose remote TCP refusal is classified without SSH-level error" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_chain_ok()
+        netx.probe.ProbeStub.set_cmd(
+            "ssh",
+            t_ssh_args("nc -zv -w 5 192.168.0.75 3306", 5),
+            "",
+            "nc: connect to 192.168.0.75 port 3306 (tcp) failed: Connection refused",
+            1,
+        )
+        let report = run_diagnose(t_profile("5s")?)
+        assert report.exit_code == 1
+        let tcp = report.checks[t_index(report, "Remote TCP")]
+        assert tcp.status is .Fail
+        assert tcp.error_class is .Some("tcp_refused")
+        assert tcp.summary.contains("connection refused")
+    }
+}
+
+test "diagnose remote TCP command timeout is bounded by the profile step timeout" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_local_ok()
+        netx.probe.ProbeStub.set_cmd("ssh", t_ssh_args("true", 1), "", "", 0)
+        netx.probe.ProbeStub.set_cmd(
+            "ssh",
+            t_ssh_args("ip route get 192.168.0.75", 1),
+            "192.168.0.75 via 10.0.0.1 dev eth0 src 10.0.0.5 uid 1000\n",
+            "",
+            0,
+        )
+        netx.probe.ProbeStub.set_cmd_hang("ssh", t_ssh_args("nc -zv -w 1 192.168.0.75 3306", 1))
+        let report = run_diagnose(t_profile("1s")?)
+        assert report.exit_code == 1
+        assert report.summary == "Remote TCP check failed; SSH access worked in this test. The error does not establish the root cause."
+        let tcp = report.checks[t_index(report, "Remote TCP")]
+        assert tcp.status is .Fail
+        assert tcp.error_class is .Some("tcp_timeout")
+        assert tcp.summary.contains("192.168.0.75:3306 · connection timed out · 1.0 s")
+        assert tcp.exit_code is .None
+        assert (tcp.command ?? "").contains("nc -zv -w 1 192.168.0.75 3306")
+        assert (tcp.error ?? "").contains("timed out")
+        assert tcp.duration_ms == 1000
+        assert netx.probe.ProbeStub.last_cmd_timeout_ns() == 1_000_000_000
+    }
+}
+
+test "diagnose missing local ssh skips every dependent check" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_chain_ok()
+        netx.probe.ProbeStub.set_cmd("which", ["ssh"], "", "", 1)
+        let report = run_diagnose(t_profile("5s")?)
+        assert report.exit_code == 1
+        assert report.summary == "SSH bastion check failed; remote checks were skipped."
+        let local = report.checks[0]
+        assert local.status is .Fail
+        assert local.error_class is .Some("tool_missing")
+        let ssh = report.checks[t_index(report, "SSH bastion")]
+        assert ssh.status is .Skip && ssh.required
+        assert ssh.error_class is .Some("dependency_failed")
+        assert report.checks[t_index(report, "Remote route")].status is .Skip
+        assert report.checks[t_index(report, "Remote TCP")].status is .Skip
+        assert netx.probe.ProbeStub.cmd_count() == 1
+    }
+}
+
+test "diagnose local environment read failure warns but continues to remote checks" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_chain_ok()
+        netx.probe.ProbeStub.set_cmd("route", ["-n", "get", "default"], "", "route: no default", 1)
+        netx.probe.ProbeStub.set_cmd("scutil", ["--dns"], "", "scutil: failed", 1)
+        let report = run_diagnose(t_profile("5s")?)
+        assert report.exit_code == 0
+        assert report.summary == "completed with warnings"
+        let local = report.checks[0]
+        assert local.status is .Warn && local.required
+        assert local.summary == "ssh found · Default route: unavailable · DNS: unavailable"
+        assert t_detail_value(local, "default_route_error").contains("route: no default")
+        assert t_detail_value(local, "dns_error").contains("scutil: failed")
+        assert report.checks[t_index(report, "SSH bastion")].status is .Pass
+        assert report.checks[t_index(report, "Remote route")].status is .Pass
+        assert report.checks[t_index(report, "Remote TCP")].status is .Pass
+    }
+}
+
+test "ssh failure classification covers common OpenSSH messages" {
+    assert ssh_failure_class("Permission denied (publickey).") == "ssh_auth_failed"
+    assert ssh_failure_class("Host key verification failed.") == "ssh_host_key_failed"
+    assert ssh_failure_class("ssh: connect to host x port 22: Connection timed out") == "ssh_timeout"
+    assert ssh_failure_class("ssh: connect to host x port 22: Connection refused") == "ssh_refused"
+    assert ssh_failure_class("ssh: Could not resolve hostname x: nodename nor servname provided") == "ssh_dns_failed"
+    assert ssh_failure_class("ssh: connect to host x port 22: No route to host") == "ssh_no_route"
+    assert ssh_failure_class("client_loop: send disconnect: Connection closed") == "ssh_connection_closed"
+    assert ssh_failure_class("something else") == "ssh_failed"
+    assert ssh_failure_summary("ssh_auth_failed") == "SSH authentication failed"
+    assert ssh_failure_summary("ssh_timeout") == "SSH connection timed out"
+}
+
+test "resolve_profile reads explicit config, HOME config and reports config errors" {
+    let yaml = """
+profiles:
+  rds-prod:
+    target:
+      host: 192.168.0.75
+      port: 3306
+    path:
+      bastion: prod-bastion
+    timeout: 2s
+"""
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        netx.probe.ProbeStub.set_file("/tmp/netx.yaml", yaml)
+        let p = resolve_profile("rds-prod", .Some("/tmp/netx.yaml"))?
+        assert p.target_host == "192.168.0.75"
+        assert p.timeout_ns == 2_000_000_000
+        assert p.source_path == "/tmp/netx.yaml"
+
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        netx.probe.ProbeStub.set_file("/home/tester/.config/netx/config.yaml", yaml)
+        let home_profile = resolve_profile("rds-prod", .None)?
+        assert home_profile.source_path == "/home/tester/.config/netx/config.yaml"
+
+        let empty_path = try { let _ = resolve_profile("rds-prod", .Some(""))?; "<ok>" } catch { e => e.message.clone() }
+        assert empty_path.contains("must not be empty")
+
+        let missing_file = try { let _ = resolve_profile("rds-prod", .Some("/tmp/missing.yaml"))?; "<ok>" } catch { e => e.message.clone() }
+        assert missing_file.contains("cannot read config")
+        assert missing_file.contains("/tmp/missing.yaml")
+
+        let missing_profile = try { let _ = resolve_profile("nope", .Some("/tmp/netx.yaml"))?; "<ok>" } catch { e => e.message.clone() }
+        assert missing_profile.contains("profile 'nope' not found")
+    }
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        let no_home = try { let _ = resolve_profile("rds-prod", .None)?; "<ok>" } catch { e => e.message.clone() }
+        assert no_home.contains("HOME is not set")
+    }
+}
+
+test "resolve_target parses direct host:port with optional bastion and timeout" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        let spec = resolve_target("192.168.0.75:3306", .None, .None, .None)?
+        assert spec.host == "192.168.0.75"
+        assert spec.port == 3306
+        assert spec.bastion == ""
+        assert spec.timeout_ns == 5_000_000_000
+        assert spec.profile_name is .None
+        assert DiagnoseTarget.label(spec) == "192.168.0.75:3306"
+
+        let spec2 = resolve_target("db.example.test:5432", .Some("jump-host"), .Some("/tmp/ignored.yaml"), .Some(2_000_000_000))?
+        assert spec2.host == "db.example.test"
+        assert spec2.port == 5432
+        assert spec2.bastion == "jump-host"
+        assert spec2.timeout_ns == 2_000_000_000
+        assert spec2.profile_name is .None
+        assert DiagnoseTarget.label(spec2) == "db.example.test:5432"
+    }
+}
+
+test "resolve_target reads named profiles and applies overrides" {
+    let yaml = """
+profiles:
+  rds-prod:
+    target:
+      host: 192.168.0.75
+      port: 3306
+    path:
+      bastion: prod-bastion
+    timeout: 2s
+"""
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        netx.probe.ProbeStub.set_file("/tmp/netx-direct.yaml", yaml)
+        let spec = resolve_target("rds-prod", .None, .Some("/tmp/netx-direct.yaml"), .None)?
+        assert spec.profile_name is .Some("rds-prod")
+        assert spec.host == "192.168.0.75"
+        assert spec.port == 3306
+        assert spec.bastion == "prod-bastion"
+        assert spec.timeout_ns == 2_000_000_000
+        assert DiagnoseTarget.label(spec) == "rds-prod"
+
+        let spec2 = resolve_target("rds-prod", .Some("other-bastion"), .Some("/tmp/netx-direct.yaml"), .Some(9_000_000_000))?
+        assert spec2.bastion == "other-bastion"
+        assert spec2.timeout_ns == 9_000_000_000
+    }
+}
+
+test "resolve_target rejects malformed direct targets and invalid bastion aliases" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        let bad_url = try { let _ = resolve_target("http://", .None, .None, .None)?; "<ok>" } catch { e => e.message.clone() }
+        assert bad_url.contains("missing a host")
+        let bad_port = try { let _ = resolve_target("192.168.0.75:abc", .None, .None, .None)?; "<ok>" } catch { e => e.message.clone() }
+        assert bad_port.contains("invalid port")
+        let bad_bastion = try { let _ = resolve_target("192.168.0.75:3306", .Some("-oProxyCommand=bad"), .None, .None)?; "<ok>" } catch { e => e.message.clone() }
+        assert bad_bastion.contains("not a valid SSH Host alias")
+        let empty_bastion = try { let _ = resolve_target("192.168.0.75:3306", .Some(""), .None, .None)?; "<ok>" } catch { e => e.message.clone() }
+        assert empty_bastion.contains("--bastion must not be empty")
+        let missing_file = try { let _ = resolve_target("rds-prod", .None, .Some("/tmp/no-such-direct.yaml"), .None)?; "<ok>" } catch { e => e.message.clone() }
+        assert missing_file.contains("cannot read config")
+        assert missing_file.contains("pass host:port directly")
+    }
+}
+
+test "run_diagnose_spec runs local direct checks without config or bastion" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_platform("macos")
+        netx.probe.ProbeStub.set_dns("db.example.test", ["203.0.113.10"])
+        netx.probe.ProbeStub.set_cmd("route", ["-n", "get", "203.0.113.10"], "interface: en0\ngateway: 192.168.1.1\n", "", 0)
+        let spec = DiagnoseTarget {
+            host: "db.example.test",
+            port: 3306,
+            bastion: "",
+            timeout_ns: 5_000_000_000,
+            profile_name: .None,
+        }
+        let report = run_diagnose_spec(spec)
+        assert report.command == "diagnose"
+        assert report.profile is .None
+        assert report.target == "db.example.test:3306"
+        assert report.exit_code == 0
+        assert report.checks.len() == 3
+        assert report.checks[0].name == "DNS" && report.checks[0].status is .Pass
+        assert report.checks[1].name == "Route" && report.checks[1].status is .Pass
+        assert report.checks[2].name == "TCP" && report.checks[2].status is .Pass
+        assert report.note.contains("from this machine only")
+    }
+}
+
+test "run_diagnose_spec runs the bastion chain for a direct target without a profile" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        t_script_chain_ok()
+        let spec = DiagnoseTarget {
+            host: "192.168.0.75",
+            port: 3306,
+            bastion: "prod-bastion",
+            timeout_ns: 5_000_000_000,
+            profile_name: .None,
+        }
+        let report = run_diagnose_spec(spec)
+        assert report.command == "diagnose"
+        assert report.profile is .None
+        assert report.exit_code == 0
+        assert report.checks.len() == 4
+        assert report.checks[1].name == "SSH bastion" && report.checks[1].status is .Pass
+        assert report.summary == "all checks passed"
+    }
+}
+
+test "resolve_target accepts http(s) URLs and rejects bastion combination" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test, std.sys.Env.Test } {
+        let spec = resolve_target("https://api.example.test/health", .None, .Some("/tmp/ignored.yaml"), .None)?
+        assert spec.url == "https://api.example.test/health"
+        assert spec.host == ""
+        assert spec.port == 0
+        assert spec.bastion == ""
+        assert spec.profile_name is .None
+        assert spec.timeout_ns == 5_000_000_000
+        assert DiagnoseTarget.label(spec) == "https://api.example.test/health"
+
+        let spec2 = resolve_target("http://host:8080/x", .None, .None, .Some(2_000_000_000))?
+        assert spec2.url == "http://host:8080/x"
+        assert spec2.timeout_ns == 2_000_000_000
+
+        let with_bastion = try { let _ = resolve_target("https://api.example.test/health", .Some("prod-bastion"), .None, .None)?; "<ok>" } catch { e => e.message.clone() }
+        assert with_bastion.contains("do not support --bastion")
+
+        let bad_url = try { let _ = resolve_target("ftp://example.com", .None, .None, .None)?; "<ok>" } catch { e => e.message.clone() }
+        assert bad_url.contains("unsupported URL scheme")
+    }
+}
+
+test "run_diagnose_spec runs local URL checks through curl" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        let stdout = "200\n203.0.113.5\n443\n0.010000\n0.020000\n0.060000\n0.090000\n0.100000\nhttps\nhttps://api.example.test/health\n"
+        netx.probe.ProbeStub.set_cmd_any("curl", stdout, "", 0)
+        let spec = DiagnoseTarget {
+            host: "",
+            port: 0,
+            bastion: "",
+            timeout_ns: 5_000_000_000,
+            profile_name: .None,
+            url: "https://api.example.test/health",
+        }
+        let report = run_diagnose_spec(spec)
+        assert report.command == "diagnose"
+        assert report.profile is .None
+        assert report.target == "https://api.example.test/health"
+        assert report.exit_code == 0
+        assert report.checks.len() == 4
+        assert report.checks[0].name == "DNS" && report.checks[0].status is .Pass
+        assert report.checks[1].name == "TCP" && report.checks[1].status is .Pass
+        assert report.checks[2].name == "TLS" && report.checks[2].status is .Pass
+        assert report.checks[3].name == "HTTP" && report.checks[3].status is .Pass
+        assert report.note.contains("from this machine only")
+    }
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        let stdout = "404\n203.0.113.5\n443\n0.010000\n0.020000\n0.060000\n0.090000\n0.100000\nhttps\nhttps://api.example.test/missing\n"
+        netx.probe.ProbeStub.set_cmd_any("curl", stdout, "", 0)
+        let spec = DiagnoseTarget {
+            host: "",
+            port: 0,
+            bastion: "",
+            timeout_ns: 5_000_000_000,
+            profile_name: .None,
+            url: "https://api.example.test/missing",
+        }
+        let report = run_diagnose_spec(spec)
+        assert report.exit_code == 1
+        assert report.summary == "HTTP failed"
+        assert report.checks[1].status is .Pass
+        assert report.checks[3].status is .Fail
+        assert report.checks[3].error_class is .Some("http_status")
+    }
+}

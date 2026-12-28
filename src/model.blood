@@ -1,0 +1,175 @@
+/// Core evidence model shared by doctor, check and diagnose.
+namespace netx.model
+
+/// Result of a single diagnostic check.
+@derive(Copy, Eq, std.Json)
+pub enum Status {
+    @std.Json(rename: "PASS") Pass,
+    @std.Json(rename: "FAIL") Fail,
+    @std.Json(rename: "WARN") Warn,
+    @std.Json(rename: "SKIP") Skip,
+    @std.Json(rename: "UNKNOWN") Unknown,
+}
+
+/// One labelled evidence row attached to a check.
+@derive(std.Json, std.Eq)
+pub struct Detail {
+    pub label: str,
+    pub value: str,
+}
+
+/// One check item with location, target, timing and raw external evidence.
+@derive(std.Json, std.Eq)
+pub struct CheckResult {
+    pub name: str,
+    pub status: Status,
+    pub required: bool = true,
+    @std.Json(omit_empty: true)
+    pub group: str = "",
+    pub location: str,
+    pub target: str,
+    pub started_at: str,
+    pub ended_at: str,
+    pub duration_ms: u64,
+    pub summary: str,
+    @std.Json(omit_empty: true)
+    pub error_class: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub command: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub exit_code: Option<i64> = .None,
+    @std.Json(omit_empty: true)
+    pub stdout: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub stderr: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub details: Vec<Detail> = [],
+}
+
+/// Complete report printed as text or JSON.
+@derive(std.Json, std.Eq)
+pub struct Report {
+    pub tool: str = "netx",
+    pub command: str,
+    @std.Json(omit_empty: true)
+    pub profile: Option<str> = .None,
+    pub target: str,
+    pub started_at: str,
+    pub ended_at: str,
+    pub duration_ms: u64,
+    pub summary: str,
+    @std.Json(omit_empty: true)
+    pub note: str = "",
+    pub checks: Vec<CheckResult>,
+    pub exit_code: u8,
+}
+
+/// Formats wall-clock now as RFC3339 UTC.
+pub fn now_timestamp() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Milliseconds between two monotonic clock readings.
+pub fn elapsed_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { 0 } else { (end_ns - start_ns) / 1_000_000 }
+}
+
+/// Monotonic start marker paired with the wall-clock start timestamp.
+pub struct CheckTiming {
+    pub started_at: str,
+    pub started_ns: u64,
+}
+
+/// Captures the current wall clock and monotonic clock.
+pub fn start_timing() -> CheckTiming needs { std.sys.Clock } {
+    CheckTiming {
+        started_at: now_timestamp(),
+        started_ns: std.sys.Clock.now(),
+    }
+}
+
+/// Builds a CheckResult from a start marker, closing timing with the current clocks.
+pub fn finish_check(
+    name: str,
+    status: Status,
+    required: bool,
+    group: str,
+    location: str,
+    target: str,
+    timing: CheckTiming,
+    summary: str,
+) -> CheckResult needs { std.sys.Clock } {
+    let ended_at = now_timestamp()
+    let duration_ms = elapsed_ms(timing.started_ns, std.sys.Clock.now())
+    CheckResult {
+        name: name.clone(),
+        status,
+        required,
+        group: group.clone(),
+        location: location.clone(),
+        target: target.clone(),
+        started_at: timing.started_at.clone(),
+        ended_at,
+        duration_ms,
+        summary: summary.clone(),
+    }
+}
+
+/// Formats a duration in milliseconds (`86 ms`, `5.0 s`).
+pub fn format_duration(ms: u64) -> str {
+    if ms < 1000 {
+        "${ms} ms"
+    } else {
+        let tenths = (ms % 1000) / 100
+        "${ms / 1000}.${tenths} s"
+    }
+}
+
+/// Exit status 1 when a required check failed, was skipped or is unknown.
+pub fn exit_code_for(checks: Vec<CheckResult>) -> u8 {
+    let failed = false
+    for c in checks {
+        if c.status is .Fail {
+            failed = true
+        }
+        if c.required && (c.status is .Skip | .Unknown) {
+            failed = true
+        }
+        if c.required && c.status is .Warn {
+            // Warnings never establish failure by themselves.
+        }
+    }
+    if failed { 1u8 } else { 0u8 }
+}
+
+/// One-line overall summary derived from the individual checks.
+pub fn summarize(checks: Vec<CheckResult>) -> str {
+    let failed: Vec<str> = []
+    let incomplete: Vec<str> = []
+    let warned: Vec<str> = []
+    for c in checks {
+        match c.status {
+            .Fail => failed.push(c.name.clone()),
+            .Skip => if c.required { incomplete.push(c.name.clone()) },
+            .Unknown => if c.required { incomplete.push(c.name.clone()) },
+            .Warn => warned.push(c.name.clone()),
+            .Pass => (),
+        }
+    }
+    if failed.len() > 0 {
+        let names = std.text.join(failed, ", ")
+        return "${names} failed"
+    }
+    if incomplete.len() > 0 {
+        let names = std.text.join(incomplete, ", ")
+        return "${names} not completed"
+    }
+    if warned.len() > 0 {
+        return "completed with warnings"
+    }
+    "all checks passed"
+}
+
+

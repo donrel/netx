@@ -1,0 +1,81 @@
+namespace netx.model
+
+fn sample_check(name: str, status: Status, required: bool) -> CheckResult needs { std.sys.Clock } {
+    let timing = start_timing()
+    finish_check(name, status, required, "", "local", "target", timing, "summary for ${name}")
+}
+
+test "exit codes cover pass, warn, fail, skip and unknown" {
+    provide { std.sys.Clock.Test } {
+        let passing: Vec<CheckResult> = [sample_check("a", .Pass, true)]
+        assert exit_code_for(passing) == 0
+        assert summarize(passing) == "all checks passed"
+
+        let warned: Vec<CheckResult> = [sample_check("a", .Pass, true), sample_check("b", .Warn, true)]
+        assert exit_code_for(warned) == 0
+        assert summarize(warned) == "completed with warnings"
+
+        let failed: Vec<CheckResult> = [sample_check("a", .Fail, true), sample_check("b", .Pass, true)]
+        assert exit_code_for(failed) == 1
+        assert summarize(failed) == "a failed"
+
+        let required_skipped: Vec<CheckResult> = [sample_check("TCP", .Skip, true)]
+        assert exit_code_for(required_skipped) == 1
+        assert summarize(required_skipped) == "TCP not completed"
+
+        let optional_skipped: Vec<CheckResult> = [sample_check("tailscale", .Skip, false), sample_check("a", .Pass, true)]
+        assert exit_code_for(optional_skipped) == 0
+        assert summarize(optional_skipped) == "all checks passed"
+
+        let unknown_required: Vec<CheckResult> = [sample_check("OS", .Unknown, true)]
+        assert exit_code_for(unknown_required) == 1
+        assert summarize(unknown_required) == "OS not completed"
+    }
+}
+
+test "duration formatting and clock durations" {
+    assert format_duration(0) == "0 ms"
+    assert format_duration(86) == "86 ms"
+    assert format_duration(999) == "999 ms"
+    assert format_duration(1000) == "1.0 s"
+    assert format_duration(5050) == "5.0 s"
+    assert format_duration(5999) == "5.9 s"
+    assert elapsed_ms(100, 50) == 0
+    assert elapsed_ms(1_000_000, 6_000_000) == 5
+}
+
+test "CheckResult and Report JSON include required evidence fields and omit empty options" {
+    provide { std.sys.Clock.Test } {
+        let timing = start_timing()
+        let c = finish_check("TCP", .Fail, true, "", "prod-bastion", "192.168.0.75:3306", timing, "connection timed out")
+        c.error_class = .Some("tcp_timeout")
+        c.error = .Some("Connection timed out")
+        c.command = .Some("ssh prod-bastion 'nc -zv -w 5 192.168.0.75 3306'")
+        c.exit_code = .Some(1)
+        c.stderr = .Some("nc: connect to 192.168.0.75 port 3306 failed: Connection timed out")
+        c.details.push(Detail { label: "attempt 1", value: "timed out" })
+        let checks: Vec<CheckResult> = [c]
+        let report = Report {
+            command: "diagnose",
+            profile: .Some("rds-prod"),
+            target: "192.168.0.75:3306",
+            started_at: "2026-01-01T00:00:00Z",
+            ended_at: "2026-01-01T00:00:05Z",
+            duration_ms: 5000,
+            summary: "Remote TCP check failed",
+            note: "This test verifies TCP reachability only.",
+            checks,
+            exit_code: 1,
+        }
+        let json = std.json.encode(report)
+        assert json.contains("\"status\":\"FAIL\"")
+        assert json.contains("\"error_class\":\"tcp_timeout\"")
+        assert json.contains("\"command\":\"ssh prod-bastion 'nc -zv -w 5 192.168.0.75 3306'\"")
+        assert json.contains("\"exit_code\":1")
+        assert json.contains("\"stderr\":\"nc: connect to 192.168.0.75 port 3306 failed: Connection timed out\"")
+        assert !json.contains("\"stdout\"")
+        assert !json.contains("\"group\"")
+        let decoded: Report = std.json.decode<Report>(json)?
+        assert decoded == report
+    }
+}

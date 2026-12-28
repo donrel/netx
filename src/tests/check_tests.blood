@@ -1,0 +1,476 @@
+namespace netx.check
+
+const T_ROUTE_MAC: str = """
+   route to: 203.0.113.10
+destination: 203.0.113.10
+    gateway: 192.168.1.1
+  interface: en0
+"""
+
+const T_ROUTE_LOOPBACK: str = """
+   route to: 127.0.0.1
+destination: 127.0.0.1
+  interface: lo0
+"""
+
+fn t_target_error(raw: str) -> str {
+    try {
+        let _ = parse_target(raw)?
+        "<no error>"
+    } catch {
+        e => e.message.clone(),
+    }
+}
+
+fn t_curl_output(
+    code: str,
+    ip: str,
+    port: str,
+    dns: str,
+    conn: str,
+    tls: str,
+    start: str,
+    total: str,
+    scheme: str,
+    url: str,
+) -> str {
+    "${code}\n${ip}\n${port}\n${dns}\n${conn}\n${tls}\n${start}\n${total}\n${scheme}\n${url}\n"
+}
+
+fn t_run_url(url: str, step_ns: u64) -> netx.model.Report needs { netx.probe.Probe, std.sys.Clock } fails { TargetError } {
+    let target = parse_target(url)?
+    run_check(target, netx.util.Timeouts.from_step(step_ns, 3))
+}
+
+fn t_args_contain(args: Vec<str>, want: str) -> bool {
+    for a in args {
+        if a == want {
+            return true
+        }
+    }
+    false
+}
+
+fn t_detail_value(c: netx.model.CheckResult, label: str) -> str {
+    for d in c.details {
+        if d.label == label {
+            return d.value.clone()
+        }
+    }
+    ""
+}
+
+test "parse_target recognizes domain, host:port, IPv6 and URL forms" {
+    let domain = parse_target("example.com")?
+    assert domain.kind is .Domain
+    assert domain.host == "example.com"
+    assert domain.port == 0
+
+    let hostport = parse_target("192.168.0.75:3306")?
+    assert hostport.kind is .HostPort
+    assert hostport.host == "192.168.0.75"
+    assert hostport.port == 3306
+
+    let v6 = parse_target("[2001:db8::1]:443")?
+    assert v6.kind is .HostPort
+    assert v6.host == "2001:db8::1"
+    assert v6.port == 443
+
+    let bare_v6 = parse_target("2001:db8::1")?
+    assert bare_v6.kind is .Domain
+    assert bare_v6.host == "2001:db8::1"
+
+    let url = parse_target("https://api.example.com/health")?
+    assert url.kind is .Url
+    assert url.scheme == "https"
+    assert url.host == "api.example.com"
+
+    let http = parse_target("http://host:8080/x?y=1")?
+    assert http.kind is .Url
+    assert http.scheme == "http"
+    assert http.host == "host:8080"
+}
+
+test "parse_target rejects malformed targets with clear errors" {
+    assert t_target_error("").contains("must not be empty")
+    assert t_target_error("bad host").contains("whitespace")
+    assert t_target_error("example.com:nope").contains("invalid port")
+    assert t_target_error(":80").contains("missing a host")
+    assert t_target_error("example.com:0").contains("between 1 and 65535")
+    assert t_target_error("example.com:70000").contains("between 1 and 65535")
+    assert t_target_error("ftp://example.com").contains("unsupported URL scheme")
+    assert t_target_error("https://").contains("missing a host")
+    assert t_target_error("[2001:db8::1]").contains("bracketed IPv6")
+    assert t_target_error("[nope]:80").contains("invalid IPv6")
+    assert t_target_error("host;bad:80").contains("unsupported characters")
+}
+
+test "route parsers extract interface and gateway from macOS and Linux output" {
+    let mac = parse_macos_route(T_ROUTE_MAC)
+    assert mac.interface == "en0"
+    assert mac.gateway == "192.168.1.1"
+    assert route_summary(mac) == "en0 → 192.168.1.1"
+
+    let direct = parse_macos_route(T_ROUTE_LOOPBACK)
+    assert direct.interface == "lo0"
+    assert direct.gateway == ""
+    assert route_summary(direct) == "lo0 (direct)"
+
+    let linux = parse_linux_route("192.168.0.75 via 10.0.0.1 dev eth0 src 10.0.0.5 uid 1000\n    cache\n")
+    assert linux.interface == "eth0"
+    assert linux.gateway == "10.0.0.1"
+    assert route_summary(linux) == "eth0 → 10.0.0.1"
+
+    let direct_linux = parse_linux_route("192.168.0.75 dev eth1 src 10.0.0.6\n")
+    assert direct_linux.interface == "eth1"
+    assert direct_linux.gateway == ""
+    assert route_summary(direct_linux) == "eth1 (direct)"
+}
+
+test "parse_curl_metrics reads curl write-out lines and rejects short output" {
+    let stdout = t_curl_output("200", "203.0.113.5", "443", "0.010000", "0.020000", "0.060000", "0.090000", "0.100000", "https", "https://api.example.test/health")
+    let m = parse_curl_metrics(stdout)
+    assert m.parsed
+    assert m.http_code == 200
+    assert m.remote_ip == "203.0.113.5"
+    assert m.remote_port == 443
+    assert m.dns_ms == 10
+    assert m.connect_ms == 20
+    assert m.appconnect_ms == 60
+    assert m.starttransfer_ms == 90
+    assert m.total_ms == 100
+    assert m.scheme == "https"
+    assert m.effective_url == "https://api.example.test/health"
+
+    let short = parse_curl_metrics("200\n\n")
+    assert !short.parsed
+}
+
+test "check_dns passes resolved addresses, skips literals, and classifies failures" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_dns("example.test", ["203.0.113.10", "2001:db8::10"])
+        let ok = check_dns("example.test", true, "local", "example.test:80", netx.util.Budget.start(0), 5_000_000_000)
+        assert ok.usable
+        assert ok.check.status is .Pass
+        assert ok.addresses.len() == 2
+        assert ok.check.details.len() == 2
+        assert t_detail_value(ok.check, "IPv4") == "203.0.113.10"
+        assert t_detail_value(ok.check, "IPv6") == "2001:db8::10"
+
+        let literal = check_dns("127.0.0.1", true, "local", "127.0.0.1:80", netx.util.Budget.start(0), 5_000_000_000)
+        assert literal.usable
+        assert literal.check.status is .Skip
+        assert !literal.check.required
+        assert literal.addresses.len() == 1 && literal.addresses[0] == "127.0.0.1"
+
+        let missing = check_dns("missing.test", true, "local", "missing.test:80", netx.util.Budget.start(0), 5_000_000_000)
+        assert !missing.usable
+        assert missing.check.status is .Fail
+        assert missing.check.error_class is .Some("dns_not_found")
+        assert (missing.check.error ?? "").contains("missing.test")
+
+        netx.probe.ProbeStub.set_dns_error("temp.test", std.sys.DnsError.TemporaryFailure { host: "temp.test" })
+        let temp = check_dns("temp.test", true, "local", "temp.test:80", netx.util.Budget.start(0), 5_000_000_000)
+        assert temp.check.status is .Fail
+        assert temp.check.error_class is .Some("dns_temporary_failure")
+
+        let budget = netx.util.Budget.start(1_000_000)
+        std.sys.Clock.Test.advance(std.time.nanos(2_000_000))
+        let skipped = check_dns("example.test", true, "local", "example.test:80", budget, 5_000_000_000)
+        assert skipped.check.status is .Skip
+        assert skipped.check.required
+        assert skipped.check.error_class is .Some("timeout_budget_exhausted")
+
+        netx.probe.ProbeStub.set_dns_hang(true)
+        let hang_budget = netx.util.Budget.start(3_000_000_000)
+        let timed = check_dns("example.test", true, "local", "example.test:80", hang_budget, 1_000_000_000)
+        assert !timed.usable
+        assert timed.check.status is .Fail
+        assert timed.check.error_class is .Some("dns_timeout")
+        assert timed.check.error is .Some("DNS lookup timed out after 1000 ms")
+        assert timed.check.duration_ms == 1000
+    }
+}
+
+test "run_check host:port passes DNS, route and TCP with resolved address evidence" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_platform("macos")
+        netx.probe.ProbeStub.set_dns("db.example.test", ["203.0.113.10"])
+        netx.probe.ProbeStub.set_cmd("route", ["-n", "get", "203.0.113.10"], T_ROUTE_MAC, "", 0)
+        let target = parse_target("db.example.test:3306")?
+        let report = run_check(target, netx.util.Timeouts.from_step(5_000_000_000, 3))
+        assert report.command == "check"
+        assert report.target == "db.example.test:3306"
+        assert report.exit_code == 0
+        assert report.summary == "all checks passed"
+        assert report.checks.len() == 3
+        assert report.checks[0].name == "DNS" && report.checks[0].status is .Pass
+        assert report.checks[1].name == "Route" && report.checks[1].status is .Pass
+        assert report.checks[1].summary == "en0 → 192.168.1.1"
+        assert report.checks[2].name == "TCP" && report.checks[2].status is .Pass
+        assert report.checks[2].summary.contains("connected to 203.0.113.10:3306")
+        assert report.checks[2].target == "203.0.113.10:3306"
+    }
+}
+
+test "run_check classifies TCP refusal and keeps the raw std error" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_platform("macos")
+        netx.probe.ProbeStub.set_dns("db.example.test", ["203.0.113.10"])
+        netx.probe.ProbeStub.set_cmd("route", ["-n", "get", "203.0.113.10"], T_ROUTE_MAC, "", 0)
+        netx.probe.ProbeStub.set_tcp_error("203.0.113.10:3306", std.sys.IoError {
+            kind: std.sys.IoKind.Other { code: std.os.ECONNREFUSED },
+            path: "203.0.113.10:3306",
+        })
+        let target = parse_target("db.example.test:3306")?
+        let report = run_check(target, netx.util.Timeouts.from_step(5_000_000_000, 3))
+        assert report.exit_code == 1
+        assert report.summary == "TCP failed"
+        assert report.checks[2].status is .Fail
+        assert report.checks[2].error_class is .Some("tcp_refused")
+        assert (report.checks[2].error ?? "").contains("Connection refused")
+        assert report.checks[2].summary.contains("connection refused")
+    }
+}
+
+test "run_check bounds TCP connect with the remaining step budget" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_platform("macos")
+        netx.probe.ProbeStub.set_dns("db.example.test", ["203.0.113.10"])
+        netx.probe.ProbeStub.set_cmd("route", ["-n", "get", "203.0.113.10"], T_ROUTE_MAC, "", 0)
+        netx.probe.ProbeStub.set_tcp_delay_ns(2_000_000_000)
+        let target = parse_target("db.example.test:3306")?
+        let report = run_check(target, netx.util.Timeouts.from_step(500_000_000, 3))
+        assert report.exit_code == 1
+        assert report.summary == "TCP failed"
+        assert report.checks[2].status is .Fail
+        assert report.checks[2].error_class is .Some("tcp_timeout")
+        assert report.checks[2].summary.contains("connection timed out")
+        assert report.checks[2].duration_ms == 500
+        assert netx.probe.ProbeStub.last_tcp_timeout_ns() == 500_000_000
+    }
+}
+
+test "run_check keeps going after DNS failure and marks dependent checks SKIP" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_platform("macos")
+        netx.probe.ProbeStub.set_dns_error("missing.test", std.sys.DnsError.NotFound { host: "missing.test" })
+        let target = parse_target("missing.test:80")?
+        let report = run_check(target, netx.util.Timeouts.from_step(5_000_000_000, 3))
+        assert report.exit_code == 1
+        assert report.summary == "DNS failed"
+        assert report.checks.len() == 3
+        assert report.checks[0].status is .Fail
+        assert report.checks[1].status is .Skip && !report.checks[1].required
+        assert report.checks[2].status is .Skip && report.checks[2].required
+        assert report.checks[2].error_class is .Some("dependency_failed")
+    }
+}
+
+test "run_check skips DNS for a literal address and still runs route and TCP" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_platform("macos")
+        netx.probe.ProbeStub.set_cmd("route", ["-n", "get", "127.0.0.1"], T_ROUTE_LOOPBACK, "", 0)
+        let target = parse_target("127.0.0.1:8080")?
+        let report = run_check(target, netx.util.Timeouts.from_step(5_000_000_000, 3))
+        assert report.exit_code == 0
+        assert report.checks.len() == 3
+        assert report.checks[0].status is .Skip && !report.checks[0].required
+        assert report.checks[1].status is .Pass && report.checks[1].summary == "lo0 (direct)"
+        assert report.checks[2].status is .Pass
+    }
+}
+
+test "run_check bounds DNS and skips later checks when overall budget is exhausted" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_platform("macos")
+        netx.probe.ProbeStub.set_dns("slow.test", ["203.0.113.10"])
+        netx.probe.ProbeStub.set_dns_delay_ns(20_000_000_000)
+        let target = parse_target("slow.test:80")?
+        let report = run_check(target, netx.util.Timeouts { step_ns: 5_000_000_000, overall_ns: 3_000_000_000 })
+        assert report.exit_code == 1
+        assert report.checks.len() == 3
+        assert report.checks[0].status is .Fail
+        assert report.checks[0].error_class is .Some("dns_timeout")
+        assert report.checks[0].duration_ms == 3000
+        assert report.checks[1].status is .Skip && !report.checks[1].required
+        assert report.checks[1].error_class is .Some("dependency_failed")
+        assert report.checks[2].status is .Skip && report.checks[2].required
+        assert report.checks[2].error_class is .Some("dependency_failed")
+        assert report.summary == "DNS failed"
+    }
+}
+
+test "run_check shrinks step timeouts with remaining overall budget" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_platform("macos")
+        netx.probe.ProbeStub.set_dns("slow.test", ["203.0.113.10"])
+        netx.probe.ProbeStub.set_dns_delay_ns(2_000_000_000)
+        netx.probe.ProbeStub.set_cmd_hang("route", ["-n", "get", "203.0.113.10"])
+        let target = parse_target("slow.test:80")?
+        let report = run_check(target, netx.util.Timeouts { step_ns: 5_000_000_000, overall_ns: 3_000_000_000 })
+        assert report.exit_code == 1
+        assert report.checks[0].status is .Pass
+        assert report.checks[0].duration_ms == 2000
+        assert report.checks[1].status is .Warn
+        assert report.checks[1].error_class is .Some("route_timeout")
+        assert report.checks[1].duration_ms == 1000
+        assert report.checks[2].status is .Skip && report.checks[2].required
+        assert report.checks[2].error_class is .Some("timeout_budget_exhausted")
+        assert report.summary == "TCP not completed"
+        assert netx.probe.ProbeStub.last_cmd_timeout_ns() == 1_000_000_000
+    }
+}
+
+test "run_check URL passes DNS, TCP, TLS and HTTP from curl evidence" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        let stdout = t_curl_output("200", "203.0.113.5", "443", "0.010000", "0.020000", "0.060000", "0.090000", "0.100000", "https", "https://api.example.test/health")
+        netx.probe.ProbeStub.set_cmd_any("curl", stdout, "", 0)
+        let report = t_run_url("https://api.example.test/health", 5_000_000_000)?
+        assert report.exit_code == 0
+        assert report.checks.len() == 4
+        assert report.checks[0].name == "DNS" && report.checks[0].status is .Pass
+        assert report.checks[1].name == "TCP" && report.checks[1].status is .Pass
+        assert report.checks[2].name == "TLS" && report.checks[2].status is .Pass
+        assert report.checks[3].name == "HTTP" && report.checks[3].status is .Pass
+        assert report.checks[3].summary.contains("HTTP 200")
+        assert t_detail_value(report.checks[3], "total_ms") == "100"
+        assert t_detail_value(report.checks[3], "remote_ip") == "203.0.113.5"
+        assert (report.checks[3].command ?? "").contains("curl --silent")
+        assert report.checks[3].exit_code is .Some(0)
+        let args = netx.probe.ProbeStub.last_args()
+        assert t_args_contain(args, "--silent")
+        assert t_args_contain(args, "--max-time")
+        assert t_args_contain(args, "https://api.example.test/health")
+    }
+}
+
+test "run_check URL marks 4xx/5xx as HTTP failure while TCP and TLS pass" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        let stdout = t_curl_output("404", "203.0.113.5", "443", "0.010000", "0.020000", "0.060000", "0.090000", "0.100000", "https", "https://api.example.test/missing")
+        netx.probe.ProbeStub.set_cmd_any("curl", stdout, "", 0)
+        let report = t_run_url("https://api.example.test/missing", 5_000_000_000)?
+        assert report.exit_code == 1
+        assert report.summary == "HTTP failed"
+        assert report.checks[0].status is .Pass
+        assert report.checks[1].status is .Pass
+        assert report.checks[2].status is .Pass
+        assert report.checks[3].status is .Fail
+        assert report.checks[3].error_class is .Some("http_status")
+        assert report.checks[3].summary.contains("HTTP 404")
+        assert (report.checks[3].error ?? "").contains("404")
+    }
+}
+
+test "run_check URL classifies curl DNS failure and preserves stderr" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        let stdout = t_curl_output("000", "", "0", "0.000000", "0.000000", "0.000000", "0.000000", "0.000000", "https", "https://nope.test/")
+        netx.probe.ProbeStub.set_cmd_any("curl", stdout, "curl: (6) Could not resolve host: nope.test", 6)
+        let report = t_run_url("https://nope.test/", 5_000_000_000)?
+        assert report.exit_code == 1
+        assert report.summary == "DNS failed"
+        assert report.checks[0].status is .Fail
+        assert report.checks[0].error_class is .Some("dns_resolution_failed")
+        assert report.checks[0].exit_code is .Some(6)
+        assert (report.checks[0].stderr ?? "").contains("Could not resolve host")
+        assert (report.checks[0].command ?? "").contains("curl")
+        assert report.checks[1].status is .Skip
+        assert report.checks[2].status is .Skip
+        assert report.checks[3].status is .Skip
+    }
+}
+
+test "run_check URL classifies curl connect failure as TCP failure" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        let stdout = t_curl_output("000", "", "-1", "0.000112", "0.000000", "0.000000", "0.000000", "0.000307", "https", "https://127.0.0.1:1/")
+        netx.probe.ProbeStub.set_cmd_any("curl", stdout, "curl: (7) Failed to connect to 127.0.0.1 port 1: Connection refused", 7)
+        let report = t_run_url("https://127.0.0.1:1/", 5_000_000_000)?
+        assert report.exit_code == 1
+        assert report.summary == "TCP failed"
+        assert report.checks[0].status is .Pass
+        assert report.checks[1].status is .Fail
+        assert report.checks[1].error_class is .Some("tcp_refused")
+        assert report.checks[2].status is .Skip
+        assert report.checks[3].status is .Skip
+    }
+}
+
+test "run_check URL classifies TLS handshake and certificate failures" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        let handshake = t_curl_output("000", "203.0.113.5", "443", "0.010000", "0.020000", "0.000000", "0.000000", "0.050000", "https", "https://api.example.test/")
+        netx.probe.ProbeStub.set_cmd_any("curl", handshake, "curl: (35) SSL routines::wrong version number", 35)
+        let report = t_run_url("https://api.example.test/", 5_000_000_000)?
+        assert report.exit_code == 1
+        assert report.summary == "TLS failed"
+        assert report.checks[0].status is .Pass
+        assert report.checks[1].status is .Pass
+        assert report.checks[2].status is .Fail
+        assert report.checks[2].error_class is .Some("tls_handshake_failed")
+        assert report.checks[3].status is .Skip
+    }
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        let cert = t_curl_output("000", "203.0.113.5", "443", "0.010000", "0.020000", "0.000000", "0.000000", "0.050000", "https", "https://api.example.test/")
+        netx.probe.ProbeStub.set_cmd_any("curl", cert, "curl: (60) SSL certificate problem: unable to get local issuer certificate", 60)
+        let report = t_run_url("https://api.example.test/", 5_000_000_000)?
+        assert report.checks[2].status is .Fail
+        assert report.checks[2].error_class is .Some("tls_certificate_error")
+        assert report.checks[2].summary.contains("certificate")
+        assert report.checks[3].status is .Skip
+    }
+}
+
+test "run_check URL classifies HTTP timeout and unparsed curl output" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        let timeout = t_curl_output("000", "203.0.113.5", "80", "0.010000", "0.020000", "0.000000", "0.000000", "5.000000", "http", "http://api.example.test/")
+        netx.probe.ProbeStub.set_cmd_any("curl", timeout, "curl: (28) Operation timed out", 28)
+        let report = t_run_url("http://api.example.test/", 5_000_000_000)?
+        assert report.exit_code == 1
+        assert report.summary == "HTTP failed"
+        assert report.checks.len() == 3
+        assert report.checks[0].status is .Pass
+        assert report.checks[1].status is .Pass
+        assert report.checks[2].status is .Fail
+        assert report.checks[2].error_class is .Some("http_timeout")
+    }
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_cmd_any("curl", "not enough output", "", 0)
+        let report = t_run_url("https://api.example.test/", 5_000_000_000)?
+        assert report.exit_code == 1
+        assert report.checks.len() == 1
+        assert report.checks[0].name == "HTTP"
+        assert report.checks[0].status is .Unknown
+        assert report.checks[0].error_class is .Some("curl_output_unparsed")
+        assert report.checks[0].stdout is .Some("not enough output")
+        assert report.checks[0].exit_code is .Some(0)
+        assert report.summary == "HTTP not completed"
+    }
+}
+
+test "run_check URL keeps command failure evidence and applies the step timeout" {
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_cmd_error_any("curl", std.sys.IoKind.NotFound, "curl")
+        let report = t_run_url("https://api.example.test/", 1_000_000_000)?
+        assert report.exit_code == 1
+        assert report.checks.len() == 1
+        assert report.checks[0].status is .Skip
+        assert report.checks[0].required
+        assert report.checks[0].error_class is .Some("tool_missing")
+        assert (report.checks[0].command ?? "").contains("curl")
+        assert report.checks[0].exit_code is .None
+        assert report.checks[0].stderr is .None
+        assert report.checks[0].error is .Some("No such file or directory (curl)")
+    }
+    provide { netx.probe.Probe.Stub, std.sys.Clock.Test } {
+        netx.probe.ProbeStub.set_cmd_hang_any("curl")
+        let report = t_run_url("https://api.example.test/", 1_000_000_000)?
+        assert report.exit_code == 1
+        assert report.checks.len() == 1
+        assert report.checks[0].status is .Fail
+        assert report.checks[0].error_class is .Some("timeout")
+        assert report.checks[0].exit_code is .None
+        assert report.checks[0].duration_ms == 1000
+        assert (report.checks[0].error ?? "").contains("timed out")
+        assert (report.checks[0].command ?? "").contains("curl")
+        assert netx.probe.ProbeStub.last_cmd_timeout_ns() == 1_000_000_000
+    }
+}

@@ -1,0 +1,488 @@
+/// Terminal text and JSON renderers for netx reports.
+namespace netx.format
+
+const ANSI_RESET: str = "\x1b[0m"
+
+/// Wraps text in an ANSI SGR sequence when color is enabled.
+pub fn paint(text: str, code: str, color: bool) -> str {
+    if color {
+        "\x1b[${code}m${text}${ANSI_RESET}"
+    } else {
+        text.clone()
+    }
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    let n = s.len()
+    if n < width {
+        for _ in 0..width - n {
+            out.push(" ")
+        }
+    }
+    out.push(s.clone())
+    out
+}
+
+fn strip_trailing_newline(s: str) -> str {
+    if s.ends_with("\r\n") && s.len() >= 2 {
+        let n = s.len()
+        return s[0..n - 2].clone()
+    }
+    if s.ends_with("\n") && s.len() >= 1 {
+        let n = s.len()
+        return s[0..n - 1].clone()
+    }
+    s.clone()
+}
+
+/// Single-character status marker used by watch and text reports.
+pub fn status_glyph(status: netx.model.Status) -> str {
+    match status {
+        .Pass => "✓",
+        .Fail => "✗",
+        .Warn => "!",
+        .Skip => "–",
+        .Unknown => "?",
+    }
+}
+
+/// Colored status marker for interactive terminals.
+pub fn glyph_colored(status: netx.model.Status, color: bool) -> str {
+    let glyph = status_glyph(status)
+    match status {
+        .Pass => paint(glyph, "32", color),
+        .Fail => paint(glyph, "31", color),
+        .Warn => paint(glyph, "33", color),
+        .Unknown => paint(glyph, "35", color),
+        .Skip => paint(glyph, "2", color),
+    }
+}
+
+fn is_ms_detail(label: str) -> bool {
+    label == "dns_ms"
+        || label == "tcp_ms"
+        || label == "tls_ms"
+        || label == "starttransfer_ms"
+        || label == "total_ms"
+}
+
+fn find_detail(details: Vec<netx.model.Detail>, label: str) -> str {
+    for d in details {
+        if d.label == label {
+            return d.value.clone()
+        }
+    }
+    ""
+}
+
+fn field_label(label: str) -> str {
+    if label == "IPv4" || label == "IPv6" {
+        return label.clone()
+    }
+    if label == "remote_ip" {
+        return "remote"
+    }
+    if label == "url" {
+        return "url"
+    }
+    if label == "address" {
+        return "address"
+    }
+    if label == "interface" {
+        return "interface"
+    }
+    if label == "gateway" {
+        return "gateway"
+    }
+    if label == "count" {
+        return "count"
+    }
+    if label == "version" {
+        return "version"
+    }
+    if label == "arch" {
+        return "arch"
+    }
+    if label == "path" {
+        return "path"
+    }
+    if label == "ssh" {
+        return "ssh"
+    }
+    if label == "hint" {
+        return "hint"
+    }
+    if label == "budget" {
+        return "budget"
+    }
+    if label.starts_with("default_route_") && label.len() > 14 {
+        let tail = label[14..label.len()].clone()
+        let rest = tail.replace("_", " ")
+        "default route ${rest}"
+    } else if label.starts_with("dns_") && label.len() > 4 {
+        let tail = label[4..label.len()].clone()
+        let rest = tail.replace("_", " ")
+        "dns ${rest}"
+    } else {
+        label.clone()
+    }
+}
+
+fn detail_value(label: str, value: str) -> str {
+    if is_ms_detail(label) {
+        "${value} ms"
+    } else {
+        value.clone()
+    }
+}
+
+fn compact_list(text: str, max_items: u64) -> str {
+    let items = text.split(", ")
+    if items.len() <= max_items {
+        return text.clone()
+    }
+    let kept: Vec<str> = []
+    for i in 0..max_items {
+        kept.push(items[i].clone())
+    }
+    let joined = std.text.join(kept, ", ")
+    "${joined} (+${items.len() - max_items} more)"
+}
+
+fn append_meta(mut out: str, label: str, value: str, color: bool) {
+    out.push(paint(pad_right(label, 8), "2", color))
+    out.push(" ")
+    out.push(value)
+    out.push("\n")
+}
+
+fn append_field(mut out: str, label: str, value: str, color: bool) {
+    out.push("      ")
+    out.push(paint(pad_right(label, 10), "2", color))
+    out.push(" ")
+    out.push(value)
+    out.push("\n")
+}
+
+fn append_raw_block(mut out: str, label: str, text: str, color: bool) {
+    let clean = strip_trailing_newline(text)
+    if clean.is_empty() {
+        return
+    }
+    let lines = clean.split("\n")
+    out.push("      ")
+    out.push(paint(pad_right(label, 10), "2", color))
+    out.push(" ")
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push("\n")
+            out.push("                ")
+        }
+        out.push(lines[i].clone())
+    }
+    out.push("\n")
+}
+
+/// Pretty JSON text (with trailing newline) for `--json`.
+pub fn render_json(report: netx.model.Report) -> str {
+    let text = std.json.encode_pretty(report)
+    text.push("\n")
+    text
+}
+
+/// Terminal text report; `color` enables ANSI styling for interactive terminals.
+pub fn render_with_color(report: netx.model.Report, color: bool) -> str {
+    match report.command {
+        "doctor" => render_doctor(report, color),
+        "diagnose" => render_diagnose(report, color),
+        _ => render_check(report, color),
+    }
+}
+
+fn append_details(mut out: str, c: netx.model.CheckResult, report_target: str, color: bool) {
+    // Merge timing details into one compact row.
+    let timing_parts: Vec<str> = []
+    let dns_ms = find_detail(c.details, "dns_ms")
+    let tcp_ms = find_detail(c.details, "tcp_ms")
+    let tls_ms = find_detail(c.details, "tls_ms")
+    let first_ms = find_detail(c.details, "starttransfer_ms")
+    let total_ms = find_detail(c.details, "total_ms")
+    if !dns_ms.is_empty() {
+        timing_parts.push("DNS ${dns_ms} ms")
+    }
+    if !tcp_ms.is_empty() {
+        timing_parts.push("TCP ${tcp_ms} ms")
+    }
+    if !tls_ms.is_empty() {
+        timing_parts.push("TLS ${tls_ms} ms")
+    }
+    if !first_ms.is_empty() {
+        timing_parts.push("first byte ${first_ms} ms")
+    }
+    if !total_ms.is_empty() {
+        timing_parts.push("total ${total_ms} ms")
+    }
+    if timing_parts.len() > 0 {
+        append_field(mut out, "timings", std.text.join(timing_parts, " · "), color)
+    }
+
+    // Merge remote_ip / remote_port into one endpoint row.
+    let remote_ip = find_detail(c.details, "remote_ip")
+    let remote_port = find_detail(c.details, "remote_port")
+    if !remote_ip.is_empty() {
+        let endpoint = if remote_port.is_empty() {
+            remote_ip.clone()
+        } else {
+            "${remote_ip}:${remote_port}"
+        }
+        append_field(mut out, "remote", endpoint, color)
+    }
+
+    for d in c.details {
+        if is_ms_detail(d.label) || d.label == "remote_ip" || d.label == "remote_port" {
+            continue
+        }
+        if d.label == "url" {
+            continue
+        }
+        if c.status is .Pass && (d.label == "interface" || d.label == "gateway") {
+            continue
+        }
+        if c.status is .Pass && (d.label == "default_route_interface" || d.label == "default_route_gateway") {
+            continue
+        }
+        if c.status is .Pass && d.label == "dns_nameserver" {
+            continue
+        }
+        let _ = report_target
+        append_field(mut out, field_label(d.label), detail_value(d.label, d.value), color)
+    }
+}
+
+fn append_evidence(mut out: str, c: netx.model.CheckResult, color: bool) {
+    if c.status is .Pass {
+        return
+    }
+    let class = match c.error_class {
+        .Some(cl) => cl.clone(),
+        .None => "",
+    }
+    let stderr_shown = match c.stderr {
+        .Some(text) => strip_trailing_newline(text),
+        .None => "",
+    }
+    let is_skip = c.status is .Skip
+    let error_label = if is_skip { "reason" } else { "error" }
+    let is_http_status = class == "http_status"
+    match c.error {
+        .Some(e) => {
+            if is_http_status {
+                append_field(mut out, error_label, "http_status", color)
+            } else if !stderr_shown.is_empty() && e == stderr_shown {
+                // The raw message is printed once under `stderr`; keep only the class here.
+                let value = if class.is_empty() { "command failed" } else { class.clone() }
+                append_field(mut out, error_label, value, color)
+            } else if is_skip && e == c.summary {
+                if class.is_empty() {
+                    append_field(mut out, error_label, e.clone(), color)
+                } else {
+                    append_field(mut out, error_label, class.clone(), color)
+                }
+            } else if class.is_empty() {
+                append_field(mut out, error_label, e.clone(), color)
+            } else {
+                append_field(mut out, error_label, "${class} · ${e}", color)
+            }
+        },
+        .None => {
+            if !class.is_empty() {
+                append_field(mut out, error_label, class.clone(), color)
+            }
+        },
+    }
+
+    // HTTP 4xx/5xx is an application response (curl exit 0): raw curl details stay in JSON.
+    if is_http_status {
+        return
+    }
+    match c.command {
+        .Some(cmd) => append_field(mut out, "cmd", cmd.clone(), color),
+        .None => (),
+    }
+    match c.exit_code {
+        .Some(code) => append_field(mut out, "exit", "${code}", color),
+        .None => (),
+    }
+    match c.stdout {
+        .Some(text) => append_raw_block(mut out, "stdout", text, color),
+        .None => (),
+    }
+    match c.stderr {
+        .Some(text) => append_raw_block(mut out, "stderr", text, color),
+        .None => (),
+    }
+}
+
+fn render_doctor(report: netx.model.Report, color: bool) -> str {
+    let out = ""
+    out.push(paint("netx doctor", "1", color))
+    out.push("\n\n")
+    let current_group = ""
+    for c in report.checks {
+        if c.group != current_group && !c.group.is_empty() {
+            if !current_group.is_empty() {
+                out.push("\n")
+            }
+            current_group = c.group.clone()
+            out.push(paint(c.group.clone(), "1", color))
+            out.push("\n")
+        }
+        let value = if c.name == "Interfaces" { compact_list(c.summary, 8) } else { c.summary.clone() }
+        let display = match c.status {
+            .Pass => value.clone(),
+            .Skip => paint(value.clone(), "2", color),
+            .Fail => value.clone(),
+            .Warn => value.clone(),
+            .Unknown => value.clone(),
+        }
+        out.push("  ")
+        out.push(glyph_colored(c.status, color))
+        out.push(" ")
+        out.push(pad_right(c.name, 15))
+        out.push(" ")
+        out.push(display)
+        out.push("\n")
+        if !(c.status is .Pass) && !(c.status is .Skip) {
+            append_evidence(mut out, c, color)
+        } else if c.status is .Skip && c.error_class is .Some(class) {
+            if class != "tool_missing" {
+                append_evidence(mut out, c, color)
+            }
+        }
+    }
+    out.push("\n")
+    out.push(paint("Result: ", "1", color))
+    out.push(report.summary.clone())
+    out.push("\n")
+    out
+}
+
+fn name_width(report: netx.model.Report) -> u64 {
+    let width = 4u64
+    for c in report.checks {
+        if c.name.len() > width {
+            width = c.name.len()
+        }
+    }
+    width
+}
+
+fn duration_width(report: netx.model.Report) -> u64 {
+    let width = 5u64
+    for c in report.checks {
+        let text = netx.model.format_duration(c.duration_ms)
+        if text.len() > width {
+            width = text.len()
+        }
+    }
+    width
+}
+
+fn append_check(mut out: str, c: netx.model.CheckResult, report_target: str, name_w: u64, dur_w: u64, color: bool) {
+    let dur = netx.model.format_duration(c.duration_ms)
+    out.push("  ")
+    out.push(glyph_colored(c.status, color))
+    out.push(" ")
+    out.push(paint(pad_right(c.name.clone(), name_w), "1", color))
+    out.push("  ")
+    out.push(paint(pad_left(dur, dur_w), "2", color))
+    out.push("  ")
+    out.push(c.summary.clone())
+    out.push("\n")
+
+    let location_matters = c.location != "local"
+    let target_matters = c.target != report_target
+        && c.target != "local"
+        && !c.summary.contains(c.target)
+        && !(c.location == "local" && c.summary.contains(c.target))
+    if location_matters || target_matters {
+        if location_matters && target_matters {
+            append_field(mut out, "at", "${c.location} · ${c.target}", color)
+        } else if location_matters {
+            append_field(mut out, "at", c.location.clone(), color)
+        } else {
+            append_field(mut out, "at", "${c.location} · ${c.target}", color)
+        }
+    }
+    append_details(mut out, c, report_target, color)
+    append_evidence(mut out, c, color)
+}
+
+fn render_check(report: netx.model.Report, color: bool) -> str {
+    let out = ""
+    out.push(paint("netx check", "1", color))
+    out.push("\n")
+    append_meta(mut out, "target", report.target.clone(), color)
+    out.push("\n")
+    let name_w = name_width(report)
+    let dur_w = duration_width(report)
+    for c in report.checks {
+        append_check(mut out, c, report.target, name_w, dur_w, color)
+    }
+    out.push("\n")
+    out.push(paint("Summary", "1", color))
+    out.push("\n  ")
+    out.push(report.summary.clone())
+    out.push("\n")
+    out
+}
+
+fn render_diagnose(report: netx.model.Report, color: bool) -> str {
+    let out = ""
+    out.push(paint("netx diagnose", "1", color))
+    out.push("\n")
+    match report.profile {
+        .Some(name) => append_meta(mut out, "profile", name.clone(), color),
+        .None => (),
+    }
+    append_meta(mut out, "target", report.target.clone(), color)
+    let bastion = ""
+    for c in report.checks {
+        if c.name == "SSH bastion" {
+            bastion = c.target.clone()
+        }
+    }
+    let is_url = report.target.starts_with("http://") || report.target.starts_with("https://")
+    if bastion.is_empty() && !is_url {
+        append_meta(mut out, "path", "Local → ${report.target}", color)
+    } else if !bastion.is_empty() {
+        append_meta(mut out, "path", "Local → ${bastion} → ${report.target}", color)
+    }
+    out.push("\n")
+    let name_w = name_width(report)
+    let dur_w = duration_width(report)
+    for c in report.checks {
+        append_check(mut out, c, report.target, name_w, dur_w, color)
+    }
+    out.push("\n")
+    out.push(paint("Summary", "1", color))
+    out.push("\n  ")
+    out.push(report.summary.clone())
+    out.push("\n")
+    if !report.note.is_empty() {
+        out.push("\n")
+        out.push(paint("Note: ", "2", color))
+        out.push(report.note.clone())
+        out.push("\n")
+    }
+    out
+}

@@ -1,0 +1,123 @@
+namespace netx.util
+
+test "parse_duration_ns accepts ms, s and m and rejects malformed values" {
+    assert parse_duration_ns("500ms") == .Some(500_000_000)
+    assert parse_duration_ns(" 5s ") == .Some(5_000_000_000)
+    assert parse_duration_ns("2m") == .Some(120_000_000_000)
+    assert parse_duration_ns("bad") is .None
+    assert parse_duration_ns("0s") is .None
+    assert parse_duration_ns("5") is .None
+    assert parse_duration_ns("1x") is .None
+    assert parse_duration_ns("-1s") is .None
+}
+
+test "seconds_text and ceil_seconds format timeouts for cli tools" {
+    assert seconds_text(4_900_000_000) == "4.900"
+    assert seconds_text(500_000_000) == "0.500"
+    assert seconds_text(0) == "0.000"
+    assert seconds_text(5_050_000_000) == "5.050"
+    assert ceil_seconds(0) == 1
+    assert ceil_seconds(1) == 1
+    assert ceil_seconds(1_000_000_000) == 1
+    assert ceil_seconds(1_000_000_001) == 2
+}
+
+test "quote_arg and command_line quote only when needed" {
+    assert quote_arg("prod-bastion") == "prod-bastion"
+    assert quote_arg("") == "''"
+    assert quote_arg("nc -zv -w 5 192.168.0.75 3306") == "'nc -zv -w 5 192.168.0.75 3306'"
+    assert quote_arg("a'b") == "'a'\\''b'"
+    assert command_line("ssh", ["prod-bastion", "nc -zv -w 5 192.168.0.75 3306"]) == "ssh prod-bastion 'nc -zv -w 5 192.168.0.75 3306'"
+}
+
+test "Budget tracks remaining time and exhausts with Clock.Test" {
+    provide { std.sys.Clock.Test } {
+        let b = Budget.start(1_000_000_000)
+        assert b.remaining() == .Some(1_000_000_000)
+        assert !b.exhausted()
+        assert b.timeout_for(0) == 1_000_000_000
+        assert b.timeout_for(400_000_000) == 400_000_000
+        std.sys.Clock.Test.advance(std.time.nanos(600_000_000))
+        assert b.remaining() == .Some(400_000_000)
+        assert b.timeout_for(5_000_000_000) == 400_000_000
+        std.sys.Clock.Test.advance(std.time.nanos(500_000_000))
+        assert b.remaining() == .Some(0)
+        assert b.exhausted()
+        assert b.timeout_for(5_000_000_000) == 0
+    }
+    provide { std.sys.Clock.Test } {
+        let unbounded = Budget.start(0)
+        assert unbounded.remaining() is .None
+        assert !unbounded.exhausted()
+        assert unbounded.timeout_for(5_000_000_000) == 5_000_000_000
+        assert unbounded.timeout_for(0) == 0
+    }
+}
+
+test "Timeouts scales overall budget from step budget" {
+    let t = Timeouts.from_step(5_000_000_000, 3)
+    assert t.step_ns == 5_000_000_000
+    assert t.overall_ns == 15_000_000_000
+    let one = Timeouts.from_step(100, 0)
+    assert one.overall_ns == 100
+}
+
+test "exit status and IoError helpers classify raw errors" {
+    assert exit_code_of(std.sys.Exit.Code { code: 7u8 }) == .Some(7)
+    assert exit_code_of(std.sys.Exit.Signal { number: 9u8 }) is .None
+    assert exit_code_of(std.sys.Exit.Unknown) is .None
+    assert exited_zero(std.sys.Exit.Code { code: 0u8 })
+    assert !exited_zero(std.sys.Exit.Code { code: 1u8 })
+    assert exit_status_text(std.sys.Exit.Code { code: 2u8 }) == "exit code 2"
+    assert exit_status_text(std.sys.Exit.Signal { number: 15u8 }) == "signal 15"
+    assert exit_status_text(std.sys.Exit.Unknown) == "unknown exit status"
+
+    let refused = std.sys.IoError { kind: std.sys.IoKind.Other { code: std.os.ECONNREFUSED }, path: "127.0.0.1:1" }
+    assert tcp_error_class(refused) == "tcp_refused"
+    assert tcp_error_summary(refused) == "connection refused"
+    assert io_error_text(refused).contains("Connection refused")
+    assert io_error_text(refused).contains("127.0.0.1:1")
+
+    let timed = std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: "curl" }
+    assert tcp_error_class(timed) == "tcp_timeout"
+    assert tcp_error_summary(timed) == "connection timed out"
+    assert io_error_text(timed).contains("curl")
+
+    let host = std.sys.IoError { kind: std.sys.IoKind.Other { code: std.os.EHOSTUNREACH }, path: "" }
+    assert tcp_error_class(host) == "tcp_host_unreachable"
+    assert tcp_error_summary(host) == "no route to host"
+    let net = std.sys.IoError { kind: std.sys.IoKind.Other { code: std.os.ENETUNREACH }, path: "" }
+    assert tcp_error_class(net) == "tcp_network_unreachable"
+    assert tcp_error_summary(net) == "network unreachable"
+    let denied = std.sys.IoError { kind: std.sys.IoKind.Denied, path: "" }
+    assert tcp_error_class(denied) == "tcp_permission_denied"
+    assert tcp_error_summary(denied) == "permission denied"
+    let unknown = std.sys.IoError { kind: std.sys.IoKind.Other { code: 1 }, path: "" }
+    assert tcp_error_class(unknown) == "tcp_error"
+}
+
+test "DnsError helpers preserve class and raw host" {
+    let not_found = std.sys.DnsError.NotFound { host: "missing.test" }
+    assert dns_error_class(not_found) == "dns_not_found"
+    assert dns_error_text(not_found).contains("missing.test")
+
+    let invalid = std.sys.DnsError.InvalidHost { host: "bad host" }
+    assert dns_error_class(invalid) == "dns_invalid_host"
+    let temp = std.sys.DnsError.TemporaryFailure { host: "t.test" }
+    assert dns_error_class(temp) == "dns_temporary_failure"
+    let server = std.sys.DnsError.ServerFailure { host: "s.test" }
+    assert dns_error_class(server) == "dns_server_failure"
+    let oom = std.sys.DnsError.OutOfMemory { host: "m.test" }
+    assert dns_error_class(oom) == "dns_out_of_memory"
+    let platform = std.sys.DnsError.Platform { host: "p.test", code: -2 }
+    assert dns_error_class(platform) == "dns_platform_error"
+    assert dns_error_text(platform).contains("-2")
+}
+
+test "contains_ci matches ASCII case-insensitively" {
+    assert contains_ci("Permission denied (publickey).", "PERMISSION DENIED")
+    assert contains_ci("Connection refused", "refused")
+    assert !contains_ci("Connection refused", "timed out")
+    assert contains_ci("anything", "")
+    assert !contains_ci("short", "longer")
+}

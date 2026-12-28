@@ -1,0 +1,196 @@
+/// Simple YAML profile loading for `netx diagnose`.
+namespace netx.config
+
+/// Configuration problem reported as a usage/config error (exit 2).
+@derive(std.Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+/// One resolved diagnose profile.
+@derive(std.Eq)
+pub struct Profile {
+    pub name: str,
+    pub description: str,
+    pub target_host: str,
+    pub target_port: u16,
+    pub protocol: str,
+    pub bastion: str,
+    pub timeout_ns: u64,
+    pub source_path: str,
+}
+
+fn allowed_host_byte(b: u8) -> bool {
+    let lower_a: u8 = 'a'
+    let lower_z: u8 = 'z'
+    let upper_a: u8 = 'A'
+    let upper_z: u8 = 'Z'
+    let digit_0: u8 = '0'
+    let digit_9: u8 = '9'
+    let dot: u8 = '.'
+    let dash: u8 = '-'
+    let underscore: u8 = '_'
+    let colon: u8 = ':'
+    (b >= lower_a && b <= lower_z)
+        || (b >= upper_a && b <= upper_z)
+        || (b >= digit_0 && b <= digit_9)
+        || b == dot
+        || b == dash
+        || b == underscore
+        || b == colon
+}
+
+/// Validates a target host that may be embedded in a fixed remote command.
+pub fn valid_target_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false
+    }
+    for i in 0..host.len() {
+        if !allowed_host_byte(host.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn allowed_bastion_byte(b: u8) -> bool {
+    let at: u8 = '@'
+    allowed_host_byte(b) || b == at
+}
+
+/// Validates an SSH config Host alias used as an ssh argument.
+pub fn valid_bastion(alias: str) -> bool {
+    if alias.is_empty() || alias.len() > 253 {
+        return false
+    }
+    let first_dash: u8 = '-'
+    if alias.byte(0) == first_dash {
+        return false
+    }
+    for i in 0..alias.len() {
+        if !allowed_bastion_byte(alias.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn require_map(doc: yaml.Doc, id: yaml.NodeId, what: str) fails { ConfigError } {
+    match doc.kind(id) {
+        .Map => (),
+        _ => fail ConfigError { message: "${what} must be a mapping" },
+    }
+}
+
+fn required_child(doc: yaml.Doc, parent: yaml.NodeId, key: str, what: str) -> yaml.NodeId fails { ConfigError } {
+    match doc.get(parent, key) {
+        .Some(id) => id,
+        .None => fail ConfigError { message: "${what}.${key} is required" },
+    }
+}
+
+fn required_str(doc: yaml.Doc, parent: yaml.NodeId, key: str, what: str) -> str fails { ConfigError } {
+    let id = required_child(doc, parent, key, what)?
+    match doc.as_str(id) {
+        .Some(s) => s,
+        .None => fail ConfigError { message: "${what}.${key} must be a string" },
+    }
+}
+
+fn optional_str(doc: yaml.Doc, parent: yaml.NodeId, key: str, what: str) -> str fails { ConfigError } {
+    match doc.get(parent, key) {
+        .None => "",
+        .Some(id) => match doc.as_str(id) {
+            .Some(s) => s,
+            .None => fail ConfigError { message: "${what}.${key} must be a string" },
+        },
+    }
+}
+
+fn required_u64(doc: yaml.Doc, parent: yaml.NodeId, key: str, what: str) -> u64 fails { ConfigError } {
+    let id = required_child(doc, parent, key, what)?
+    match doc.as_u64(id) {
+        .Some(n) => n,
+        .None => match doc.as_str(id) {
+            .Some(s) => try { std.num.parse_u64(s)? } catch {
+                std.Malformed { .. } => fail ConfigError { message: "${what}.${key} must be a positive integer" },
+                std.Overflow { .. } => fail ConfigError { message: "${what}.${key} is out of range" },
+            },
+            .None => fail ConfigError { message: "${what}.${key} must be a positive integer" },
+        },
+    }
+}
+
+/// Parses one profile out of config YAML text.
+pub fn load_profile(text: str, profile_name: str, source_path: str) -> Profile fails { ConfigError } {
+    if profile_name.is_empty() {
+        fail ConfigError { message: "profile name must not be empty" }
+    }
+    let doc: yaml.Doc = try { yaml.Doc.parse(text)? } catch {
+        yaml.Error { line, col, msg, .. } => fail ConfigError {
+            message: "invalid YAML in ${source_path}: ${msg} (line ${line}, column ${col})",
+        },
+    }
+    let root = match doc.root_id() {
+        .Some(id) => id,
+        .None => fail ConfigError { message: "config is empty: ${source_path}" },
+    }
+    require_map(doc, root, "config")?
+    let profiles = required_child(doc, root, "profiles", "config")?
+    require_map(doc, profiles, "profiles")?
+    let node = match doc.get(profiles, profile_name) {
+        .Some(id) => id,
+        .None => fail ConfigError { message: "profile '${profile_name}' not found in ${source_path}" },
+    }
+    let what = "profiles.${profile_name}"
+    require_map(doc, node, what)?
+
+    let description = optional_str(doc, node, "description", what)?
+
+    let target = required_child(doc, node, "target", what)?
+    require_map(doc, target, "${what}.target")?
+    let target_host = required_str(doc, target, "host", "${what}.target")?
+    if !valid_target_host(target_host) {
+        fail ConfigError {
+            message: "${what}.target.host '${target_host}' contains unsupported characters",
+        }
+    }
+    let port_raw = required_u64(doc, target, "port", "${what}.target")?
+    if port_raw < 1 || port_raw > 65535 {
+        fail ConfigError { message: "${what}.target.port must be between 1 and 65535" }
+    }
+    let target_port = port_raw.to_u16()
+
+    let protocol = optional_str(doc, target, "protocol", "${what}.target")?
+    let proto = if protocol.is_empty() { "tcp" } else { protocol }
+    if proto != "tcp" {
+        fail ConfigError { message: "${what}.target.protocol '${proto}' is not supported (only tcp)" }
+    }
+
+    let path_node = required_child(doc, node, "path", what)?
+    require_map(doc, path_node, "${what}.path")?
+    let bastion = required_str(doc, path_node, "bastion", "${what}.path")?
+    if !valid_bastion(bastion) {
+        fail ConfigError { message: "${what}.path.bastion '${bastion}' is not a valid SSH Host alias" }
+    }
+
+    let timeout_raw = optional_str(doc, node, "timeout", what)?
+    let timeout_text = if timeout_raw.is_empty() { "5s" } else { timeout_raw }
+    let timeout_ns = match netx.util.parse_duration_ns(timeout_text) {
+        .Some(ns) => ns,
+        .None => fail ConfigError {
+            message: "${what}.timeout '${timeout_text}' is invalid (use e.g. 500ms, 5s, 2m)",
+        },
+    }
+
+    Profile {
+        name: profile_name.clone(),
+        description,
+        target_host,
+        target_port,
+        protocol: proto.clone(),
+        bastion,
+        timeout_ns,
+        source_path: source_path.clone(),
+    }
+}
