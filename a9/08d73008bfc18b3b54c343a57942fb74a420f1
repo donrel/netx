@@ -1,0 +1,19 @@
+.github/workflows/release.yml
+  s_2e834f0e725b3d::t_898eb62a397452 45
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a908d73008bfc18b3b54c343a57942fb74a420f1",
+  "prompts": {},
+  "sessions": {
+    "s_2e834f0e725b3d": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d4468dfd7ffdoOfIQkfeNzasON",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "tangtianbo <xoqqpp@gmail.com>"
+    }
+  }
+}
