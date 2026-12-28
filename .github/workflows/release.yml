@@ -42,6 +42,7 @@ jobs:
       - name: Verify
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood test
           blood lint
