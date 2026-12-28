@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-15
+          - target: linux-x86_64
+            os: ubuntu-24.04
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang lld
+          fi
+
+      - name: Install Blood 0.0.25
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "${RUNNER_TEMP}/install-blood.sh"
+          sh "${RUNNER_TEMP}/install-blood.sh" --version 0.0.25
+          echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
+
+      - name: Verify
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood lint
+
+      - name: Build
+        run: |
+          mkdir -p dist
+          blood build -o dist/netx
+          chmod +x dist/netx
+          ./dist/netx --version
+          ./dist/netx --help >/dev/null
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          target="${{ matrix.target }}"
+          asset="netx-${version}-${target}"
+          mkdir -p "stage/${asset}"
+          cp dist/netx "stage/${asset}/netx"
+          chmod +x "stage/${asset}/netx"
+          tar -czf "dist/${asset}.tar.gz" -C "stage/${asset}" netx
+          ls -lh "dist/${asset}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netx-${{ matrix.target }}
+          path: dist/netx-*.tar.gz
+
+  publish:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: release-assets
+        run: |
+          sha256sum netx-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || \
+            gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
+              --title "netx ${GITHUB_REF_NAME}" --generate-notes
+          gh release upload "${GITHUB_REF_NAME}" netx-*.tar.gz SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" --clobber

@@ -4,6 +4,25 @@
 
 详细功能介绍与输出示例见 [docs/feature-introduction.md](docs/feature-introduction.md)。
 
+## 安装
+
+运行时不需要安装 Blood 或 Clang；`netx` 是单文件原生二进制，按需调用系统已有工具（如 `curl`、`ssh`、`ip`、`nc`）。
+
+### Homebrew
+
+```bash
+brew install donrel/tap/netx
+```
+
+### 预编译二进制
+
+从 [GitHub Releases](https://github.com/donrel/netx/releases) 下载对应平台压缩包（macOS arm64 / Linux x86_64 / Linux arm64），解压后运行：
+
+```bash
+chmod +x netx
+./netx doctor
+```
+
 ## 命令
 
 ```bash
